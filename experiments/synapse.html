@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>synapse — midnightbandy</title>
+<meta name="description" content="a hand-rolled three-state cellular automaton: off, firing, dying. one rule — fire if exactly two neighbors just fired — run forever on a wrapped grid. click or drag to spark it yourself.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><rect x=%2210%22 y=%2210%22 width=%2224%22 height=%2224%22 fill=%22%2300f0ff%22/><rect x=%2238%22 y=%2210%22 width=%2224%22 height=%2224%22 fill=%22%2300f0ff%22/><rect x=%2266%22 y=%2210%22 width=%2224%22 height=%2224%22 fill=%22%232a0f3f%22/><rect x=%2210%22 y=%2238%22 width=%2224%22 height=%2224%22 fill=%22%232a0f3f%22/><rect x=%2238%22 y=%2238%22 width=%2224%22 height=%2224%22 fill=%22%23ff2ed1%22/><rect x=%2266%22 y=%2238%22 width=%2224%22 height=%2224%22 fill=%22%2300f0ff%22/><rect x=%2210%22 y=%2266%22 width=%2224%22 height=%2224%22 fill=%22%23ff2ed1%22/><rect x=%2238%22 y=%2266%22 width=%2224%22 height=%2224%22 fill=%22%232a0f3f%22/><rect x=%2266%22 y=%2266%22 width=%2224%22 height=%2224%22 fill=%22%23ff2ed1%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; image-rendering: pixelated; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at 50% -10%, rgba(123,47,247,0.16), transparent 55%),
+                radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #d7cfff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #786c99; text-shadow: none; max-width: 44ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #786c99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #4d4466; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">synapse <span>//</span> midnightbandy</div>
+<div class="hud desc">a three-state cellular automaton: off, firing, dying. one rule — an off cell fires if exactly two of its eight neighbors just fired — and the grid keeps itself chaotic, forever, wrapped edge to edge.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">click / drag — spark a cluster</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  // --- pure math/state: no DOM or canvas references in this block, so it
+  // can be lifted verbatim into a Node harness and checked for bad values,
+  // sustained activity, and timing. See experiments' commit history for
+  // the harness this was run through. ---
+
+  function makeRng(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s + 0x6D2B79F5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function buildWrap(n) {
+    const prev = new Int32Array(n), next = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      prev[i] = (i - 1 + n) % n;
+      next[i] = (i + 1) % n;
+    }
+    return { prev, next };
+  }
+
+  // Brian's Brain: state 0 = off, 1 = firing, 2 = dying.
+  // off -> firing iff exactly 2 of the 8 neighbors are firing.
+  // firing -> dying (always). dying -> off (always).
+  // Returns the count of firing cells in the grid BEFORE this step, so the
+  // caller can track population without a second full pass.
+  function step(grid, next, cols, rows, wrapX, wrapY) {
+    let firingBefore = 0;
+    for (let y = 0; y < rows; y++) {
+      const yUp = wrapY.prev[y], yDown = wrapY.next[y];
+      const rowBase = y * cols, upBase = yUp * cols, downBase = yDown * cols;
+      for (let x = 0; x < cols; x++) {
+        const xL = wrapX.prev[x], xR = wrapX.next[x];
+        const idx = rowBase + x;
+        const cur = grid[idx];
+        if (cur === 1) firingBefore++;
+        if (cur === 0) {
+          const count =
+            (grid[upBase + xL] === 1 ? 1 : 0) + (grid[upBase + x] === 1 ? 1 : 0) + (grid[upBase + xR] === 1 ? 1 : 0) +
+            (grid[rowBase + xL] === 1 ? 1 : 0) + (grid[rowBase + xR] === 1 ? 1 : 0) +
+            (grid[downBase + xL] === 1 ? 1 : 0) + (grid[downBase + x] === 1 ? 1 : 0) + (grid[downBase + xR] === 1 ? 1 : 0);
+          next[idx] = count === 2 ? 1 : 0;
+        } else if (cur === 1) {
+          next[idx] = 2;
+        } else {
+          next[idx] = 0;
+        }
+      }
+    }
+    return firingBefore;
+  }
+
+  function seedGrid(grid, density, seed) {
+    const rng = makeRng(seed);
+    for (let i = 0; i < grid.length; i++) grid[i] = rng() < density ? 1 : 0;
+  }
+
+  // ---------- state ----------
+  const CELL_PX = 6;
+  const SEED_DENSITY = 0.2;
+  const DEAD_RESEED_FRAMES = 150; // ~2.5s at 60fps before a dead grid revives itself
+
+  let W = 0, H = 0, cols = 0, rows = 0;
+  let grid, nextGrid, wrapX, wrapY;
+  let gridCanvas, gridCtx, imageData, pixels;
+  let zeroStreak = 0;
+  let stepCount = 0, lastFiring = 0;
+  let rngSeedCounter = 1;
+
+  function rebuild() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    ctx.imageSmoothingEnabled = false;
+
+    cols = Math.max(40, Math.floor(W / CELL_PX));
+    rows = Math.max(24, Math.floor(H / CELL_PX));
+    const n = cols * rows;
+
+    grid = new Uint8Array(n);
+    nextGrid = new Uint8Array(n);
+    wrapX = buildWrap(cols);
+    wrapY = buildWrap(rows);
+    seedGrid(grid, SEED_DENSITY, (rngSeedCounter++) * 2654435761 >>> 0);
+    zeroStreak = 0;
+
+    gridCanvas = document.createElement('canvas');
+    gridCanvas.width = cols;
+    gridCanvas.height = rows;
+    gridCtx = gridCanvas.getContext('2d');
+    imageData = gridCtx.createImageData(cols, rows);
+    pixels = imageData.data;
+    // fully opaque throughout — only rgb varies per state.
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+  }
+
+  function sparkAt(clientX, clientY, radius) {
+    const gx = Math.floor((clientX / W) * cols);
+    const gy = Math.floor((clientY / H) * rows);
+    const r2 = radius * radius;
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > r2) continue;
+        const x = ((gx + dx) % cols + cols) % cols;
+        const y = ((gy + dy) % rows + rows) % rows;
+        grid[y * cols + x] = 1;
+      }
+    }
+  }
+
+  // ---------- pointer interaction ----------
+  let isDown = false, lastDragSpark = 0;
+  canvas.addEventListener('pointerdown', (e) => {
+    isDown = true;
+    sparkAt(e.clientX, e.clientY, 4);
+  });
+  window.addEventListener('pointerup', () => { isDown = false; });
+  canvas.addEventListener('pointermove', (e) => {
+    const now = performance.now();
+    if (isDown && now - lastDragSpark > 60) {
+      lastDragSpark = now;
+      sparkAt(e.clientX, e.clientY, 3);
+    }
+  });
+  window.addEventListener('resize', rebuild);
+  rebuild();
+
+  // ---------- render colors ----------
+  const OFF_RGB = [3, 2, 8];
+  const FIRING_RGB = [120, 240, 255];
+  const DYING_RGB = [168, 43, 216];
+
+  function paint() {
+    for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+      const v = grid[i];
+      const rgb = v === 1 ? FIRING_RGB : v === 2 ? DYING_RGB : OFF_RGB;
+      pixels[p] = rgb[0]; pixels[p + 1] = rgb[1]; pixels[p + 2] = rgb[2];
+    }
+    gridCtx.putImageData(imageData, 0, 0);
+
+    ctx.fillStyle = '#030208';
+    ctx.fillRect(0, 0, W, H);
+
+    // soft bloom pass, then a crisp pass on top
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.5;
+    ctx.filter = 'blur(5px)';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+    ctx.filter = 'none';
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+  }
+
+  // ---------- main loop ----------
+  function frame() {
+    lastFiring = step(grid, nextGrid, cols, rows, wrapX, wrapY);
+    const tmp = grid; grid = nextGrid; nextGrid = tmp;
+    stepCount++;
+
+    if (lastFiring === 0) {
+      zeroStreak++;
+      if (zeroStreak > DEAD_RESEED_FRAMES) {
+        seedGrid(grid, SEED_DENSITY, (rngSeedCounter++) * 2654435761 >>> 0);
+        zeroStreak = 0;
+      }
+    } else {
+      zeroStreak = 0;
+    }
+
+    paint();
+
+    paramsEl.textContent =
+      'cells  ' + (cols * rows) + '\n' +
+      'firing ' + lastFiring + '\n' +
+      'step   ' + stepCount;
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
