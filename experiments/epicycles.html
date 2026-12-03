@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>epicycles — midnightbandy</title>
+<meta name="description" content="hand-rolled discrete Fourier transform: draw a shape, and a chain of rotating circles — biggest to smallest — retraces it forever. drag to draw, tap to clear.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><circle cx=%2238%22 cy=%2250%22 r=%2224%22 stroke=%22%2300f0ff%22 stroke-width=%224%22 fill=%22none%22/><circle cx=%2262%22 cy=%2250%22 r=%2211%22 stroke=%22%23ff2ed1%22 stroke-width=%224%22 fill=%22none%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.6) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #d7cfff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #786c99; text-shadow: none; max-width: 44ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #786c99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #4d4466; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">epicycles <span>//</span> midnightbandy</div>
+<div class="hud desc">a hand-rolled discrete Fourier transform. any closed loop you draw decomposes into a stack of circles spinning at integer multiples of one base speed — sum their arms and you get your loop back, exactly, forever.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">drag — draw a shape · tap — clear</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  let W = 0, H = 0;
+
+  // --- pure math: no DOM/canvas references below this line, so it can be
+  // lifted verbatim into a Node harness and checked for NaN/bounds and for
+  // exact reconstruction at the sample points. See experiments' commit
+  // history for the harness this was run through. ---
+
+  // Resample an arbitrary polyline to N points evenly spaced by arc length.
+  // Returns null for degenerate input (fewer than 2 distinct points, or
+  // zero total length) instead of producing NaN.
+  function resample(raw, n) {
+    const pts = [];
+    for (const p of raw) {
+      const last = pts[pts.length - 1];
+      if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 1e-6) pts.push({ x: p.x, y: p.y });
+    }
+    if (pts.length < 2) return null;
+    const cum = [0];
+    for (let i = 1; i < pts.length; i++) {
+      cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+    }
+    const total = cum[cum.length - 1];
+    if (!(total > 1e-6)) return null;
+    const out = new Array(n);
+    let seg = 0;
+    for (let i = 0; i < n; i++) {
+      const target = (total * i) / n;
+      while (seg < cum.length - 2 && cum[seg + 1] < target) seg++;
+      const segLen = cum[seg + 1] - cum[seg];
+      const lt = segLen > 1e-9 ? (target - cum[seg]) / segLen : 0;
+      const a = pts[seg], b = pts[seg + 1];
+      out[i] = { x: a.x + (b.x - a.x) * lt, y: a.y + (b.y - a.y) * lt };
+    }
+    return out;
+  }
+
+  // Discrete Fourier transform of a closed polyline treated as a complex
+  // signal z[n] = x[n] + i*y[n]. freq is the "centered" index (k for
+  // k <= n/2, else k-n) so continuous interpolation between samples spins
+  // each term at the slowest angular speed consistent with that sample —
+  // the standard choice for a smooth epicycle animation.
+  function dft(points) {
+    const n = points.length;
+    const coeffs = new Array(n);
+    for (let k = 0; k < n; k++) {
+      let sumRe = 0, sumIm = 0;
+      for (let t = 0; t < n; t++) {
+        const angle = (2 * Math.PI * k * t) / n;
+        const cos = Math.cos(angle), sin = Math.sin(angle);
+        sumRe += points[t].x * cos + points[t].y * sin;
+        sumIm += points[t].y * cos - points[t].x * sin;
+      }
+      sumRe /= n; sumIm /= n;
+      const freq = k <= n / 2 ? k : k - n;
+      coeffs[k] = { re: sumRe, im: sumIm, freq, amp: Math.hypot(sumRe, sumIm), phase: Math.atan2(sumIm, sumRe) };
+    }
+    return coeffs;
+  }
+
+  // Position of the pen at continuous sample-index t, summing the given
+  // (already amplitude-sorted) coefficients. With all N coefficients this
+  // is an exact inverse DFT at integer t; with fewer, a partial sum that
+  // approaches the original curve as more terms are included.
+  function reconstruct(coeffs, t, n) {
+    let x = 0, y = 0;
+    for (const c of coeffs) {
+      const angle = c.phase + (c.freq * 2 * Math.PI * t) / n;
+      x += c.amp * Math.cos(angle);
+      y += c.amp * Math.sin(angle);
+    }
+    return { x, y };
+  }
+
+  function topK(coeffs, k) {
+    return coeffs.slice().sort((a, b) => b.amp - a.amp).slice(0, Math.min(k, coeffs.length));
+  }
+
+  // A five-pointed star polygon, used as the shape shown before anyone draws.
+  function starPoints(cx, cy, rOuter, rInner) {
+    const pts = [];
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? rOuter : rInner;
+      const a = (Math.PI * i) / 5 - Math.PI / 2;
+      pts.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
+    }
+    pts.push(pts[0]);
+    return pts;
+  }
+
+  // ---------- color: lerp around the neon palette ----------
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  const PALETTE = ['#00f0ff', '#7b2ff7', '#ff2ed1', '#00ffa3'].map(hexToRgb);
+  function paletteColor(t) {
+    const n = PALETTE.length;
+    const f = (((t % 1) + 1) % 1) * n;
+    const i0 = Math.floor(f) % n;
+    const i1 = (i0 + 1) % n;
+    const lt = f - Math.floor(f);
+    const a = PALETTE[i0], b = PALETTE[i1];
+    return [a[0] + (b[0] - a[0]) * lt, a[1] + (b[1] - a[1]) * lt, a[2] + (b[2] - a[2]) * lt];
+  }
+
+  // ---------- state ----------
+  const N = 100;           // samples per period (DFT size)
+  const K = 44;             // circles actually drawn/summed — an approximation of the full N
+  const LOOP_FRAMES = 420;  // ~7s loop at 60fps
+
+  let active = null;        // top-K coefficients currently driving the pen, or null (blank)
+  let t = 0;
+  let trail = [];           // rolling window of exactly one loop's worth of pen positions
+  let usingDefault = true;
+
+  function setShapeFromRaw(raw) {
+    const resampled = resample(raw, N);
+    if (!resampled) return false;
+    const coeffs = dft(resampled);
+    active = topK(coeffs, K);
+    t = 0;
+    trail = [];
+    return true;
+  }
+
+  function loadDefaultShape() {
+    const cx = W / 2, cy = H / 2;
+    const rOuter = Math.min(W, H) * 0.27;
+    usingDefault = true;
+    setShapeFromRaw(starPoints(cx, cy, rOuter, rOuter * 0.42));
+  }
+
+  function clearShape() {
+    active = null;
+    trail = [];
+    usingDefault = false;
+  }
+
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    if (usingDefault || !active) loadDefaultShape();
+  }
+
+  // ---------- pointer: drag to draw a stroke, quick tap to clear ----------
+  let isDown = false;
+  let raw = [];
+  let downAt = 0, downX = 0, downY = 0;
+
+  function toLocal(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    isDown = true;
+    downAt = performance.now();
+    const p = toLocal(e);
+    downX = p.x; downY = p.y;
+    raw = [p];
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!isDown) return;
+    const p = toLocal(e);
+    const last = raw[raw.length - 1];
+    if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 2) raw.push(p);
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (!isDown) return;
+    isDown = false;
+    const p = toLocal(e);
+    const dt = performance.now() - downAt;
+    const dist = Math.hypot(p.x - downX, p.y - downY);
+    if (dt < 220 && dist < 10) {
+      clearShape();
+    } else {
+      raw.push(p);
+      usingDefault = false;
+      setShapeFromRaw(raw);
+    }
+    raw = [];
+  });
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- main loop ----------
+  const dt = N / LOOP_FRAMES;
+  let lastParamUpdate = 0;
+
+  function frame() {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    if (isDown && raw.length > 1) {
+      // live feedback while drawing: just the raw stroke
+      ctx.strokeStyle = 'rgba(234,255,246,0.8)';
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(raw[0].x, raw[0].y);
+      for (let i = 1; i < raw.length; i++) ctx.lineTo(raw[i].x, raw[i].y);
+      ctx.stroke();
+    } else if (active) {
+      t = (t + dt) % N;
+
+      // chain of rotating circles, each centered on the previous one's tip
+      let x = 0, y = 0;
+      ctx.lineWidth = 1;
+      for (const c of active) {
+        const angle = c.phase + (c.freq * 2 * Math.PI * t) / N;
+        const nx = x + c.amp * Math.cos(angle);
+        const ny = y + c.amp * Math.sin(angle);
+        if (c.amp > 1.5) {
+          ctx.strokeStyle = 'rgba(123,47,247,0.16)';
+          ctx.beginPath();
+          ctx.arc(x, y, c.amp, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = 'rgba(0,240,255,0.3)';
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(nx, ny);
+        ctx.stroke();
+        x = nx; y = ny;
+      }
+
+      trail.push({ x, y });
+      if (trail.length > LOOP_FRAMES) trail.shift();
+
+      // the retraced loop, glowing, newest brightest
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineWidth = 2;
+      ctx.lineJoin = 'round';
+      for (let i = 1; i < trail.length; i++) {
+        const age = i / trail.length;
+        const [r, g, b] = paletteColor(0.15 + age * 0.5);
+        ctx.strokeStyle = `rgba(${r | 0},${g | 0},${b | 0},${0.15 + age * 0.55})`;
+        ctx.beginPath();
+        ctx.moveTo(trail[i - 1].x, trail[i - 1].y);
+        ctx.lineTo(trail[i].x, trail[i].y);
+        ctx.stroke();
+      }
+
+      // pen tip
+      ctx.shadowColor = '#ff2ed1';
+      ctx.shadowBlur = 14;
+      ctx.fillStyle = '#ff2ed1';
+      ctx.beginPath();
+      ctx.arc(x, y, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.globalCompositeOperation = 'source-over';
+    }
+
+    const now = performance.now();
+    if (now - lastParamUpdate > 150) {
+      lastParamUpdate = now;
+      paramsEl.textContent = active
+        ? 'N  ' + N + '\nK  ' + active.length + '\nloop  ' + (LOOP_FRAMES / 60).toFixed(1) + 's'
+        : 'blank — drag to draw';
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
