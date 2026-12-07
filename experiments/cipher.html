@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>cipher — midnightbandy</title>
+<meta name="description" content="a message hides in the falling noise. sweep the signal line — mouse, finger, whatever — across it to decrypt one character at a time.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><rect x=%2210%22 y=%2210%22 width=%2224%22 height=%2224%22 fill=%22%2300f0ff%22/><rect x=%2238%22 y=%2210%22 width=%2224%22 height=%2224%22 fill=%22%232a0f3f%22/><rect x=%2266%22 y=%2210%22 width=%2224%22 height=%2224%22 fill=%22%2300f0ff%22/><rect x=%2210%22 y=%2238%22 width=%2224%22 height=%2224%22 fill=%22%23ff2ed1%22/><rect x=%2238%22 y=%2238%22 width=%2224%22 height=%2224%22 fill=%22%232a0f3f%22/><rect x=%2266%22 y=%2238%22 width=%2224%22 height=%2224%22 fill=%22%23ff2ed1%22/><rect x=%2210%22 y=%2266%22 width=%2224%22 height=%2224%22 fill=%22%2300f0ff%22/><rect x=%2238%22 y=%2266%22 width=%2224%22 height=%2224%22 fill=%22%23ff2ed1%22/><rect x=%2266%22 y=%2266%22 width=%2224%22 height=%2224%22 fill=%22%2300f0ff%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at 50% -10%, rgba(123,47,247,0.18), transparent 55%),
+                radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.68) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #d7cfff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #786c99; text-shadow: none; max-width: 42ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #786c99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #4d4466; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">cipher <span>//</span> midnightbandy</div>
+<div class="hud desc">a message hides in the falling noise. sweep the signal line across it — one character resolves at a time, the rest stays static.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">move / drag along the line — decrypt<br>idle too long and it scans itself</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  // ======================= PURE-LOGIC-START =======================
+  // Everything in this block touches no DOM/canvas and can be lifted
+  // verbatim into a Node harness to check for bad values, correct
+  // unlock timing, and in-bounds output before it ever hits a screen.
+
+  function makeRng(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s + 0x6D2B79F5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const CIPHER_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&*+-=<>/?~';
+
+  function pickGlyph(rng) {
+    return CIPHER_CHARS[Math.floor(rng() * CIPHER_CHARS.length)];
+  }
+
+  const clamp01 = (v) => v < 0 ? 0 : v > 1 ? 1 : v;
+
+  // Lays a phrase out as a monospace row centered in a W x H viewport.
+  // Pure geometry — no fonts are measured, a fixed char-width ratio is
+  // assumed (true for JetBrains Mono), so this is cheap to verify.
+  function layoutPhrase(phrase, W) {
+    const maxFont = 30, minFont = 14;
+    const CHAR_W_RATIO = 0.62;
+    let fontSize = Math.max(minFont, Math.min(maxFont, (W * 0.88) / (phrase.length * CHAR_W_RATIO)));
+    const charW = fontSize * CHAR_W_RATIO;
+    const totalWidth = charW * phrase.length;
+    const startX = (W - totalWidth) / 2;
+    const slots = [];
+    for (let i = 0; i < phrase.length; i++) {
+      const ch = phrase[i];
+      slots.push({
+        ch,
+        isSpace: ch === ' ',
+        x: startX + i * charW + charW / 2,
+      });
+    }
+    return { fontSize, charW, slots };
+  }
+
+  // Builds a fresh decrypt-state for a layout: parallel arrays sized to
+  // the phrase, charge in [0,1], decrypted booleans, and a count of
+  // characters that actually need decrypting (spaces are free).
+  function makeCipherState(slots) {
+    const n = slots.length;
+    const charge = new Float32Array(n);
+    const decrypted = new Uint8Array(n);
+    let remaining = 0;
+    for (let i = 0; i < n; i++) {
+      if (slots[i].isSpace) decrypted[i] = 1;
+      else remaining++;
+    }
+    return { charge, decrypted, remaining, total: remaining };
+  }
+
+  // Advances charge toward 1 for every un-decrypted, non-space slot
+  // based on 2D proximity of (pointerX, pointerY) to (slot.x, lineY).
+  // Returns the indices newly unlocked this call. Mutates state in place.
+  function updateCipherCharge(state, slots, dt, pointerX, pointerY, lineY, opts) {
+    const RADIUS_X = opts.radiusX, RADIUS_Y = opts.radiusY, RATE = opts.rate;
+    const unlocked = [];
+    for (let i = 0; i < slots.length; i++) {
+      if (state.decrypted[i]) continue;
+      const dx = pointerX - slots[i].x;
+      const dy = pointerY - lineY;
+      const px = clamp01(1 - Math.abs(dx) / RADIUS_X);
+      const py = clamp01(1 - Math.abs(dy) / RADIUS_Y);
+      const proximity = px * py;
+      if (proximity > 0) {
+        state.charge[i] = clamp01(state.charge[i] + proximity * RATE * dt);
+        if (state.charge[i] >= 1) {
+          state.decrypted[i] = 1;
+          state.remaining--;
+          unlocked.push(i);
+        }
+      }
+    }
+    return unlocked;
+  }
+
+  // A slow lissajous-ish drift used only when nobody has touched the
+  // piece recently, so it keeps decrypting itself at a lazy pace.
+  function autoscanPosition(t, W, lineY) {
+    const x = W / 2 + Math.sin(t * 0.21) * W * 0.46;
+    const y = lineY + Math.sin(t * 0.07) * 10;
+    return { x, y };
+  }
+
+  // One rain-column step. `drops` and `margins` are parallel Float32Arrays
+  // in "row units" / pixels. Advances in place, re-seeds a column once its
+  // head clears the viewport plus its own random margin, and returns
+  // nothing — callers read the arrays back.
+  function stepRain(drops, speeds, margins, rowH, H, dt, rng) {
+    for (let i = 0; i < drops.length; i++) {
+      drops[i] += speeds[i] * dt;
+      if (drops[i] * rowH > H + margins[i]) {
+        drops[i] = -rng() * 20;
+        speeds[i] = 6 + rng() * 10;
+        margins[i] = rng() * H * 0.6;
+      }
+    }
+  }
+
+  // ======================== PURE-LOGIC-END =========================
+
+  const PHRASES = [
+    'YOU WERE NOT SUPPOSED TO FIND THIS',
+    'THE HANDLER IS STILL LISTENING',
+    'NO ONE IS COMING. KEEP MOVING',
+    'THIS CHANNEL IS NOT SECURE',
+    'SIGNAL ACQUIRED. ORIGIN UNKNOWN',
+    'EVERY STREAM HIDES A SENDER',
+    'YOU ARE NOT THE FIRST TO LOOK',
+    'DECODE AND SAY NOTHING',
+    'SOMEONE IS WATCHING THE NOISE',
+    'THE SIGNAL REMEMBERS YOU',
+  ];
+
+  const RAIN_FONT = 16;
+  const RAIN_COL_W = RAIN_FONT;
+  const FADE_ALPHA = 0.085;
+  const CHARGE_OPTS = { radiusX: 110, radiusY: 130, rate: 2.1 };
+  const REAL_POINTER_TIMEOUT = 4000;
+  const HOLD_MS = 2200;
+
+  let W = 0, H = 0, lineY = 0;
+  let drops, speeds, margins, colColors;
+  let rng = makeRng(0xC1F3E8);
+
+  let phraseIndex = -1;
+  let layout, state;
+  let justUnlocked = []; // {i, at}
+  let holdUntil = 0;
+  let decodedCount = 0;
+
+  let pointerX = 0, pointerY = 0, lastRealPointerAt = -Infinity;
+  let startTime = performance.now();
+
+  function nextPhrase() {
+    let idx = phraseIndex;
+    if (PHRASES.length > 1) {
+      while (idx === phraseIndex) idx = Math.floor(rng() * PHRASES.length);
+    } else idx = 0;
+    phraseIndex = idx;
+    layout = layoutPhrase(PHRASES[phraseIndex], W);
+    state = makeCipherState(layout.slots);
+    justUnlocked = [];
+  }
+
+  function rebuild() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    lineY = Math.round(H * 0.5);
+
+    const cols = Math.max(8, Math.ceil(W / RAIN_COL_W));
+    drops = new Float32Array(cols);
+    speeds = new Float32Array(cols);
+    margins = new Float32Array(cols);
+    colColors = new Uint8Array(cols);
+    for (let i = 0; i < cols; i++) {
+      drops[i] = -rng() * (H / RAIN_FONT);
+      speeds[i] = 6 + rng() * 10;
+      margins[i] = rng() * H * 0.6;
+      colColors[i] = rng() < 0.12 ? 1 : 0; // rare magenta column among cyan/mint
+    }
+
+    if (!layout) nextPhrase();
+    else {
+      layout = layoutPhrase(PHRASES[phraseIndex], W);
+    }
+  }
+
+  function setPointer(x, y) {
+    pointerX = x; pointerY = y; lastRealPointerAt = performance.now();
+  }
+  window.addEventListener('pointermove', (e) => setPointer(e.clientX, e.clientY));
+  window.addEventListener('pointerdown', (e) => setPointer(e.clientX, e.clientY));
+  window.addEventListener('touchmove', (e) => {
+    if (e.touches[0]) setPointer(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: true });
+  window.addEventListener('resize', rebuild);
+  rebuild();
+
+  function drawRain(dt) {
+    ctx.fillStyle = `rgba(0,0,0,${FADE_ALPHA})`;
+    ctx.fillRect(0, 0, W, H);
+
+    stepRain(drops, speeds, margins, RAIN_FONT, H, dt, rng);
+
+    ctx.font = `${RAIN_FONT}px 'JetBrains Mono', monospace`;
+    ctx.textBaseline = 'top';
+    for (let i = 0; i < drops.length; i++) {
+      const y = drops[i] * RAIN_FONT;
+      if (y < -RAIN_FONT || y > H) continue;
+      const glyph = pickGlyph(rng);
+      ctx.fillStyle = colColors[i] === 1 ? 'rgba(255,46,209,0.75)' : 'rgba(0,240,255,0.55)';
+      ctx.fillText(glyph, i * RAIN_COL_W, y);
+    }
+  }
+
+  function drawLine(t) {
+    const pulse = 0.55 + 0.25 * Math.sin(t * 1.6);
+    const grad = ctx.createLinearGradient(0, 0, W, 0);
+    grad.addColorStop(0, 'rgba(123,47,247,0)');
+    grad.addColorStop(0.5, `rgba(187,131,255,${pulse})`);
+    grad.addColorStop(1, 'rgba(123,47,247,0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, lineY - 1, W, 2);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.filter = 'blur(6px)';
+    ctx.fillRect(0, lineY - 2, W, 4);
+    ctx.filter = 'none';
+    ctx.restore();
+  }
+
+  function drawPhrase(now, dt) {
+    const bandH = layout.fontSize * 2.1;
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(0, lineY - bandH / 2, W, bandH);
+
+    ctx.font = `700 ${layout.fontSize}px 'JetBrains Mono', monospace`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    for (let i = 0; i < layout.slots.length; i++) {
+      const slot = layout.slots[i];
+      if (slot.isSpace) continue;
+      const charge = state.charge[i];
+
+      if (state.decrypted[i]) {
+        const unlock = justUnlocked.find((u) => u.i === i);
+        let scale = 1;
+        if (unlock) {
+          const age = now - unlock.at;
+          if (age < 260) scale = 1 + 0.5 * (1 - age / 260);
+          else justUnlocked = justUnlocked.filter((u) => u.i !== i);
+        }
+        ctx.save();
+        ctx.translate(slot.x, lineY);
+        ctx.scale(scale, scale);
+        ctx.shadowColor = 'rgba(0,240,255,0.9)';
+        ctx.shadowBlur = 14;
+        ctx.fillStyle = '#9ffff0';
+        ctx.fillText(slot.ch, 0, 0);
+        ctx.restore();
+      } else {
+        const glyph = pickGlyph(rng);
+        const r = 77 + (255 - 77) * charge;
+        const g = 68 + (46 - 68) * charge;
+        const b = 102 + (209 - 102) * charge;
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = `rgb(${r | 0},${g | 0},${b | 0})`;
+        ctx.fillText(glyph, slot.x, lineY);
+      }
+    }
+    ctx.shadowBlur = 0;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+  }
+
+  let lastT = performance.now();
+  function frame() {
+    const now = performance.now();
+    const dt = Math.min(0.05, (now - lastT) / 1000);
+    lastT = now;
+    const t = (now - startTime) / 1000;
+
+    let px = pointerX, py = pointerY;
+    if (now - lastRealPointerAt > REAL_POINTER_TIMEOUT) {
+      const auto = autoscanPosition(t, W, lineY);
+      px = auto.x; py = auto.y;
+    }
+
+    drawRain(dt);
+    drawLine(t);
+
+    if (state.remaining === 0) {
+      // fully decrypted: arm a hold window once, then sit on the
+      // finished phrase until it elapses before rolling the next one.
+      if (holdUntil === 0) {
+        holdUntil = now + HOLD_MS;
+        decodedCount++;
+      }
+      drawPhrase(now, dt);
+      if (now >= holdUntil) {
+        holdUntil = 0;
+        nextPhrase();
+      }
+    } else {
+      const unlocked = updateCipherCharge(state, layout.slots, dt, px, py, lineY, CHARGE_OPTS);
+      if (unlocked.length) {
+        for (const i of unlocked) justUnlocked.push({ i, at: now });
+      }
+      drawPhrase(now, dt);
+    }
+
+    const decryptedCount = layout.slots.length - state.remaining - (layout.slots.filter(s => s.isSpace).length);
+    const totalChars = state.total;
+    paramsEl.textContent =
+      'transmission  ' + (phraseIndex + 1) + ' / ' + PHRASES.length + '\n' +
+      'resolved      ' + (totalChars - state.remaining) + ' / ' + totalChars + '\n' +
+      'decoded       ' + decodedCount;
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
