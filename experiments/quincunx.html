@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>quincunx — midnightbandy</title>
+<meta name="description" content="a hand-rolled Galton board: pegs, walls, circle collisions, nothing else. drop balls and watch the chaos add up to a bell curve.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><circle cx=%2250%22 cy=%2220%22 r=%226%22 fill=%22%2300f0ff%22/><circle cx=%2232%22 cy=%2244%22 r=%226%22 fill=%22%2300f0ff%22/><circle cx=%2268%22 cy=%2244%22 r=%226%22 fill=%22%2300f0ff%22/><path d=%22M15 92 L30 60 L70 60 L85 92 Z%22 stroke=%22%23ff2ed1%22 stroke-width=%223%22 fill=%22none%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #d7cfff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #786c99; text-shadow: none; max-width: 42ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #786c99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #4d4466; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">galton board <span>//</span> quincunx</div>
+<div class="hud desc">rows of pegs, a wall on either side, hand-rolled circle collisions — nothing is told which way to fall. drop enough balls and the chaos settles into a bell curve.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">click / tap to drop a ball · it drops on its own too · r — reset</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  let W = 0, H = 0;
+
+  // ---------- board layout: a brick-pattern grid of pegs spanning a walled play area ----------
+  const PEG_R = 3.2;
+  const BALL_R = 4.8;
+  const GRAVITY = 900;       // px/s^2
+  const REST = 0.42;         // restitution on a peg hit
+  const WALL_REST = 0.5;     // restitution off the side walls
+  const MAX_SPEED = 1800;    // px/s, hard clamp so nothing can tunnel or blow up
+  const SUBSTEP_DT = 1 / 120;
+  const MAX_SUBSTEPS = 6;
+  const DROP_INTERVAL = 420; // ms between automatic drops
+  const MAX_ACTIVE = 160;
+
+  let layout = null;
+  let pegs = [];
+  let bins = [];
+  let active = [];
+  let dropped = 0;
+  let lastDropAt = 0;
+  let maxBin = 1;
+
+  function computeLayout() {
+    const small = W < 560;
+    const ROWS = small ? 13 : 14;
+    const COLS = small ? 9 : 13;
+    const marginTop = H * 0.16;
+    const marginBottom = H * 0.30;
+    const playW = Math.min(W * 0.86, small ? W * 0.86 : 760);
+    const left = (W - playW) / 2;
+    const right = left + playW;
+    const spacing = playW / (COLS - 1);
+    const rowGap = (H - marginTop - marginBottom) / ROWS;
+    const binLineY = marginTop + ROWS * rowGap + rowGap * 0.5;
+    const barFloorY = H - Math.max(56, H * 0.08);
+    return { ROWS, COLS, marginTop, marginBottom, playW, left, right, spacing, rowGap, binLineY, barFloorY };
+  }
+
+  function buildPegs(L) {
+    const out = [];
+    for (let r = 0; r < L.ROWS; r++) {
+      const y = L.marginTop + r * L.rowGap;
+      const odd = r % 2 === 1;
+      const n = odd ? L.COLS - 1 : L.COLS;
+      const offset = odd ? L.spacing / 2 : 0;
+      for (let c = 0; c < n; c++) {
+        out.push({ x: L.left + offset + c * L.spacing, y, r: PEG_R });
+      }
+    }
+    return out;
+  }
+
+  function rebuild() {
+    layout = computeLayout();
+    pegs = buildPegs(layout);
+    bins = new Array(layout.COLS).fill(0);
+    active = [];
+    dropped = 0;
+    maxBin = 1;
+  }
+
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    rebuild();
+  }
+
+  // ---------- physics: one ball vs. walls + every peg, verified standalone before this went in ----------
+  function stepBall(ball, dt) {
+    ball.vy += GRAVITY * dt;
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+
+    if (ball.x < layout.left + BALL_R) { ball.x = layout.left + BALL_R; ball.vx = Math.abs(ball.vx) * WALL_REST; }
+    if (ball.x > layout.right - BALL_R) { ball.x = layout.right - BALL_R; ball.vx = -Math.abs(ball.vx) * WALL_REST; }
+
+    for (const p of pegs) {
+      const dx = ball.x - p.x, dy = ball.y - p.y;
+      const dist2 = dx * dx + dy * dy;
+      const minDist = BALL_R + p.r;
+      if (dist2 < minDist * minDist && dist2 > 1e-9) {
+        const dist = Math.sqrt(dist2);
+        const nx = dx / dist, ny = dy / dist;
+        const overlap = minDist - dist;
+        ball.x += nx * overlap;
+        ball.y += ny * overlap;
+        const vn = ball.vx * nx + ball.vy * ny;
+        if (vn < 0) {
+          ball.vx -= (1 + REST) * vn * nx;
+          ball.vy -= (1 + REST) * vn * ny;
+        }
+        // tiny tangential jitter: breaks the dead-center tie a ball/peg hit would otherwise lock into
+        const tx = -ny, ty = nx;
+        const jitter = (Math.random() - 0.5) * 14;
+        ball.vx += tx * jitter;
+        ball.vy += ty * jitter;
+        ball.hits++;
+      }
+    }
+
+    const sp2 = ball.vx * ball.vx + ball.vy * ball.vy;
+    if (sp2 > MAX_SPEED * MAX_SPEED) {
+      const s = MAX_SPEED / Math.sqrt(sp2);
+      ball.vx *= s; ball.vy *= s;
+    }
+
+    ball.trail.push(ball.x, ball.y);
+    if (ball.trail.length > 16) ball.trail.splice(0, ball.trail.length - 16);
+  }
+
+  function dropBallAt(x) {
+    if (active.length >= MAX_ACTIVE) return;
+    const clampedX = Math.min(layout.right - BALL_R, Math.max(layout.left + BALL_R, x));
+    active.push({
+      x: clampedX + (Math.random() - 0.5) * 2,
+      y: layout.marginTop - layout.rowGap * 1.5,
+      vx: (Math.random() - 0.5) * 4,
+      vy: 0,
+      hue: Math.random(),
+      hits: 0,
+      trail: []
+    });
+    dropped++;
+  }
+
+  // ---------- pointer / keys ----------
+  function toLocal(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+  canvas.addEventListener('pointerdown', (e) => {
+    const { x } = toLocal(e);
+    dropBallAt(x);
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r' || e.key === 'R') rebuild();
+    if (e.key === ' ') dropBallAt((layout.left + layout.right) / 2);
+  });
+  window.addEventListener('resize', resize);
+
+  resize();
+
+  // ---------- render ----------
+  function binColor(t) {
+    // low bins: violet, mid: magenta, tall bins: mint — reads as a heat climb
+    const hue = 290 - t * 150;
+    return `hsl(${hue}, 90%, ${50 + t * 15}%)`;
+  }
+
+  let lastT = performance.now();
+  let lastParamUpdate = 0;
+
+  function frame(now) {
+    let dt = (now - lastT) / 1000;
+    lastT = now;
+    if (dt > 0.1) dt = 0.1;
+
+    const steps = Math.min(MAX_SUBSTEPS, Math.max(1, Math.round(dt / SUBSTEP_DT)));
+    for (let s = 0; s < steps; s++) {
+      for (let i = active.length - 1; i >= 0; i--) {
+        const ball = active[i];
+        stepBall(ball, SUBSTEP_DT);
+        if (ball.y >= layout.binLineY) {
+          let idx = Math.round((ball.x - layout.left) / layout.spacing);
+          idx = Math.min(layout.COLS - 1, Math.max(0, idx));
+          bins[idx]++;
+          if (bins[idx] > maxBin) maxBin = bins[idx];
+          active.splice(i, 1);
+        }
+      }
+    }
+
+    if (now - lastDropAt > DROP_INTERVAL) {
+      lastDropAt = now;
+      dropBallAt((layout.left + layout.right) / 2);
+    }
+
+    // clear — structural elements stay crisp, no inherited trail
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+
+    // walls
+    ctx.strokeStyle = 'rgba(120, 108, 153, 0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(layout.left, layout.marginTop - layout.rowGap);
+    ctx.lineTo(layout.left, layout.binLineY);
+    ctx.moveTo(layout.right, layout.marginTop - layout.rowGap);
+    ctx.lineTo(layout.right, layout.binLineY);
+    ctx.stroke();
+
+    // pegs
+    ctx.globalCompositeOperation = 'lighter';
+    for (const p of pegs) {
+      ctx.beginPath();
+      ctx.fillStyle = '#00f0ff';
+      ctx.shadowColor = 'rgba(0,240,255,0.9)';
+      ctx.shadowBlur = 6;
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+
+    // bin dividers + histogram
+    const barTop = layout.binLineY + layout.rowGap * 0.3;
+    const barMaxH = Math.max(20, layout.barFloorY - barTop);
+    ctx.globalCompositeOperation = 'source-over';
+    for (let i = 0; i < layout.COLS; i++) {
+      const x = layout.left + i * layout.spacing;
+      ctx.strokeStyle = 'rgba(120, 108, 153, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x - layout.spacing / 2, barTop);
+      ctx.lineTo(x - layout.spacing / 2, layout.barFloorY);
+      ctx.stroke();
+
+      const count = bins[i];
+      if (count > 0) {
+        const t = count / maxBin;
+        const h = t * barMaxH;
+        ctx.fillStyle = binColor(t);
+        ctx.globalAlpha = 0.85;
+        ctx.fillRect(x - layout.spacing * 0.38, layout.barFloorY - h, layout.spacing * 0.76, h);
+        ctx.globalAlpha = 1;
+
+        if (layout.spacing > 24) {
+          ctx.fillStyle = 'rgba(215, 207, 255, 0.55)';
+          ctx.font = '9px "JetBrains Mono", monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(String(count), x, layout.barFloorY + 13);
+        }
+      }
+    }
+
+    // balls + short glow trail
+    ctx.globalCompositeOperation = 'lighter';
+    for (const ball of active) {
+      const hue = 185 + ball.hue * 130;
+      if (ball.trail.length >= 4) {
+        ctx.beginPath();
+        ctx.moveTo(ball.trail[0], ball.trail[1]);
+        for (let k = 2; k < ball.trail.length; k += 2) ctx.lineTo(ball.trail[k], ball.trail[k + 1]);
+        ctx.strokeStyle = `hsla(${hue}, 95%, 65%, 0.35)`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.fillStyle = `hsl(${hue}, 100%, 72%)`;
+      ctx.shadowColor = `hsla(${hue}, 100%, 65%, 0.95)`;
+      ctx.shadowBlur = 10;
+      ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.globalCompositeOperation = 'source-over';
+
+    if (now - lastParamUpdate > 150) {
+      lastParamUpdate = now;
+      const peak = bins.indexOf(maxBin);
+      paramsEl.textContent =
+        'dropped ' + String(dropped).padStart(6) + '\n' +
+        'active  ' + String(active.length).padStart(6) + '\n' +
+        'peak    ' + String(peak >= 0 ? peak : 0).padStart(6);
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
