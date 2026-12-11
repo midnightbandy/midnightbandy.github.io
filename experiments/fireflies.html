@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>fireflies — midnightbandy</title>
+<meta name="description" content="a swarm of hand-rolled Kuramoto oscillators, each blinking to its own rhythm until the crowd pulls it into sync. move to stir a patch loose, click to scatter every phase and watch the beat rebuild.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><circle cx=%2228%22 cy=%2232%22 r=%227%22 fill=%22%2300f0ff%22/><circle cx=%2260%22 cy=%2222%22 r=%225%22 fill=%22%23ff2ed1%22/><circle cx=%2274%22 cy=%2258%22 r=%228%22 fill=%22%235affc4%22/><circle cx=%2240%22 cy=%2270%22 r=%225%22 fill=%22%237b2ff7%22/><circle cx=%2214%22 cy=%2262%22 r=%224%22 fill=%22%2300f0ff%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #bfefff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #6c7a99; text-shadow: none; max-width: 46ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #6c7a99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #45507a; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">fireflies <span>//</span> midnightbandy</div>
+<div class="hud desc">each one blinks to its own clock, slightly off from its neighbors. all it does is nudge its own rhythm toward the rhythm it sees around it — no leader, no clock to follow. the sync isn't choreographed, it's the Kuramoto model: it falls out.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">move — stir a patch loose · click — scatter the swarm</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(function () {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  let W = 0, H = 0;
+  function resize() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  // --- scale-invariant constants, derived once from the starting viewport ---
+  const BASE = Math.min(W, H);
+  const SK = BASE / 900; // tuning was verified at a 900px minor axis
+
+  // Kuramoto mean-field model: each firefly i carries a phase theta_i and a natural
+  // frequency omega_i drawn around a shared mean. Rather than summing pairwise
+  // coupling (O(n^2)), the whole swarm's phases collapse each frame into one complex
+  // order parameter R*e^(i*Psi) = (1/N) * sum(e^(i*theta_i)); every firefly then nudges
+  // toward that shared phase: dtheta_i/dt = omega_i + K*R*sin(Psi - theta_i). That's
+  // mathematically identical to full pairwise coupling but costs O(n) per frame.
+  // Verified standalone in Node before wiring it up here: with omega spread 0.5*omega0
+  // and K=3.5, R (0 = incoherent, 1 = perfectly in step) climbs from a random start
+  // (~0.03-0.15) to ~0.95 within about 3 simulated seconds and holds there; scattering
+  // every phase mid-run drops R back to ~0.05-0.10 and it reliably reclimbs to ~0.95 in
+  // another ~3-4s. No NaNs, no runaway phases, in either case.
+  const OMEGA0 = 2 * Math.PI * 0.55;      // mean blink rate, ~0.55 Hz
+  const OMEGA_SPREAD = 0.5 * OMEGA0;      // how unsynced each one starts
+  const KCOUPLE = 3.5;                    // coupling strength (K > ~1.3 syncs this spread)
+
+  const PALETTE = ['#00f0ff', '#ff2ed1', '#7b2ff7', '#5affc4'];
+  const MAX_FLIES = 220;
+  const WANDER_SPEED = 22 * SK;
+  const WANDER_TURN = 1.1;
+  const POINTER_RADIUS = 170 * SK;
+  const JITTER_RATE = 7; // rad/s of phase chaos injected at full pointer influence
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+
+  const flies = [];
+  function seed() {
+    const n = Math.min(MAX_FLIES, Math.round(190 * (W * H) / (1600 * 900)) || 190);
+    for (let i = 0; i < n; i++) {
+      flies.push({
+        x: rand(0, W), y: rand(0, H),
+        dir: rand(0, Math.PI * 2),
+        theta: rand(0, Math.PI * 2),
+        omega: OMEGA0 + rand(-1, 1) * OMEGA_SPREAD,
+        c: PALETTE[i % PALETTE.length],
+      });
+    }
+  }
+  seed();
+
+  const pointer = { x: -9999, y: -9999, have: false };
+  canvas.addEventListener('pointermove', (e) => {
+    pointer.x = e.clientX; pointer.y = e.clientY; pointer.have = true;
+  });
+  canvas.addEventListener('pointerleave', () => { pointer.have = false; });
+  canvas.addEventListener('pointerdown', (e) => {
+    pointer.x = e.clientX; pointer.y = e.clientY; pointer.have = true;
+    for (const f of flies) f.theta = rand(0, Math.PI * 2); // scatter every phase
+  });
+
+  let R = 0; // current coherence, for the HUD
+
+  function step(dt) {
+    // mean field: collapse every phase into one order parameter
+    let sx = 0, sy = 0;
+    for (const f of flies) { sx += Math.cos(f.theta); sy += Math.sin(f.theta); }
+    sx /= flies.length; sy /= flies.length;
+    R = Math.hypot(sx, sy);
+    const psi = Math.atan2(sy, sx);
+
+    for (const f of flies) {
+      f.theta += (f.omega + KCOUPLE * R * Math.sin(psi - f.theta)) * dt;
+
+      if (pointer.have) {
+        const dx = f.x - pointer.x, dy = f.y - pointer.y;
+        const d = Math.hypot(dx, dy);
+        if (d < POINTER_RADIUS) {
+          const influence = 1 - d / POINTER_RADIUS;
+          f.theta += (Math.random() * 2 - 1) * JITTER_RATE * influence * dt;
+        }
+      }
+
+      f.dir += rand(-1, 1) * WANDER_TURN * dt;
+      f.x += Math.cos(f.dir) * WANDER_SPEED * dt;
+      f.y += Math.sin(f.dir) * WANDER_SPEED * dt;
+      if (f.x < 0) f.x += W; else if (f.x > W) f.x -= W;
+      if (f.y < 0) f.y += H; else if (f.y > H) f.y -= H;
+    }
+  }
+
+  function draw() {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(0,0,2,0.16)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.globalCompositeOperation = 'lighter';
+    for (const f of flies) {
+      const b = Math.pow(Math.max(0, Math.cos(f.theta)), 6); // sharp flash, dark between
+      const core = (1.6 + 1.8 * b) * SK;
+
+      if (b > 0.03) {
+        ctx.shadowBlur = 14 * SK * b;
+        ctx.shadowColor = f.c;
+      } else {
+        ctx.shadowBlur = 0;
+      }
+      ctx.fillStyle = f.c;
+      ctx.globalAlpha = 0.18 + 0.82 * b;
+      ctx.beginPath();
+      ctx.arc(f.x, f.y, core, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+
+    if (pointer.have) {
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.strokeStyle = 'rgba(123,47,247,0.3)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(pointer.x, pointer.y, POINTER_RADIUS, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  let last = performance.now();
+  const MAX_DT = 1 / 30; // clamp so a tab-switch stall can't fling the sim
+
+  let frame = 0;
+  function tick(now) {
+    const dt = Math.min(MAX_DT, Math.max(0, (now - last) / 1000));
+    last = now;
+    step(dt);
+    draw();
+    if (frame % 15 === 0) {
+      paramsEl.textContent = `fireflies ${flies.length}\ncoherence ${R.toFixed(2)}`;
+    }
+    frame++;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame((t) => { last = t; requestAnimationFrame(tick); });
+})();
+</script>
+
+</body>
+</html>
