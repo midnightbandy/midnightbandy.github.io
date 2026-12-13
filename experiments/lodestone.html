@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>lodestone — midnightbandy</title>
+<meta name="description" content="a hand-rolled magnetic pendulum over three lodestones. drop the bob anywhere and watch which one claims it — the boundary between them is a fractal that fills itself in.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><circle cx=%2250%22 cy=%2222%22 r=%228%22 fill=%22%2300f0ff%22/><circle cx=%2222%22 cy=%2272%22 r=%228%22 fill=%22%23ff2ed1%22/><circle cx=%2278%22 cy=%2272%22 r=%228%22 fill=%22%235affc4%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+  #bg { z-index: 0; }
+  #c { z-index: 1; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #bfefff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #6c7a99; text-shadow: none; max-width: 46ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #6c7a99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #45507a; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="bg"></canvas>
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">lodestone <span>//</span> midnightbandy</div>
+<div class="hud desc">three magnets, one damped pendulum, zero libraries. drop the bob and watch which lodestone claims it — the line between them never stops being jagged.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">click / tap — drop the pendulum · it settles on its own</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(function () {
+  const bgCanvas = document.getElementById('bg');
+  const bgCtx = bgCanvas.getContext('2d');
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  let W = 0, H = 0, CX = 0, CY = 0, SCALE = 0;
+  function resize() {
+    W = bgCanvas.width = canvas.width = window.innerWidth;
+    H = bgCanvas.height = canvas.height = window.innerHeight;
+    CX = W / 2; CY = H / 2;
+    SCALE = Math.min(W, H) * 0.33;
+    buildScanQueue();
+    bgCtx.fillStyle = '#000';
+    bgCtx.fillRect(0, 0, W, H);
+  }
+
+  // --- physics: a damped pendulum over three fixed magnets, in normalized units ---
+  // magnet positions on a unit circumradius triangle; bob position/velocity also normalized,
+  // mapped to screen pixels only for drawing (toScreen / toNorm below).
+  const MAGNETS = [
+    { x: 0, y: -1, color: '#00f0ff', glow: 'rgba(0,240,255,' },
+    { x: -0.866025, y: 0.5, color: '#ff2ed1', glow: 'rgba(255,46,209,' },
+    { x: 0.866025, y: 0.5, color: '#5affc4', glow: 'rgba(90,255,196,' },
+  ];
+  const DAMP = 0.5;
+  const SPRING = 0.2;
+  const MAGK = 0.6;
+  const H2 = 0.07;
+
+  function accel(x, y, vx, vy) {
+    let ax = -DAMP * vx - SPRING * x;
+    let ay = -DAMP * vy - SPRING * y;
+    for (let i = 0; i < 3; i++) {
+      const m = MAGNETS[i];
+      const dx = m.x - x, dy = m.y - y;
+      const r2 = dx * dx + dy * dy + H2;
+      const f = MAGK / (r2 * Math.sqrt(r2));
+      ax += f * dx;
+      ay += f * dy;
+    }
+    return [ax, ay];
+  }
+
+  function rk4Step(s, dt) {
+    function deriv(st) {
+      const [ax, ay] = accel(st.x, st.y, st.vx, st.vy);
+      return { x: st.vx, y: st.vy, vx: ax, vy: ay };
+    }
+    const k1 = deriv(s);
+    const s2 = { x: s.x + k1.x * dt / 2, y: s.y + k1.y * dt / 2, vx: s.vx + k1.vx * dt / 2, vy: s.vy + k1.vy * dt / 2 };
+    const k2 = deriv(s2);
+    const s3 = { x: s.x + k2.x * dt / 2, y: s.y + k2.y * dt / 2, vx: s.vx + k2.vx * dt / 2, vy: s.vy + k2.vy * dt / 2 };
+    const k3 = deriv(s3);
+    const s4 = { x: s.x + k3.x * dt, y: s.y + k3.y * dt, vx: s.vx + k3.vx * dt, vy: s.vy + k3.vy * dt };
+    const k4 = deriv(s4);
+    return {
+      x: s.x + (dt / 6) * (k1.x + 2 * k2.x + 2 * k3.x + k4.x),
+      y: s.y + (dt / 6) * (k1.y + 2 * k2.y + 2 * k3.y + k4.y),
+      vx: s.vx + (dt / 6) * (k1.vx + 2 * k2.vx + 2 * k3.vx + k4.vx),
+      vy: s.vy + (dt / 6) * (k1.vy + 2 * k2.vy + 2 * k3.vy + k4.vy),
+    };
+  }
+
+  // fast classify used only to color the background basin map: fewer, coarser steps
+  function classify(x0, y0) {
+    let s = { x: x0, y: y0, vx: 0, vy: 0 };
+    for (let i = 0; i < 900; i++) {
+      s = rk4Step(s, 0.018);
+      if (!Number.isFinite(s.x) || !Number.isFinite(s.y)) return -1;
+    }
+    let best = -1, bestD = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const d = Math.hypot(MAGNETS[i].x - s.x, MAGNETS[i].y - s.y);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
+  function toScreen(nx, ny) { return [CX + nx * SCALE, CY + ny * SCALE]; }
+  function toNorm(px, py) { return [(px - CX) / SCALE, (py - CY) / SCALE]; }
+
+  // --- progressive background scan: colors the plane by which magnet a resting start settles near ---
+  let scanQueue = [];
+  let scanCell = 8;
+  let scanIdx = 0;
+  function buildScanQueue() {
+    scanCell = Math.max(5, Math.round(8 * (Math.min(W, H) / 900)));
+    scanQueue = [];
+    for (let py = 0; py < H; py += scanCell) {
+      for (let px = 0; px < W; px += scanCell) {
+        scanQueue.push(px, py);
+      }
+    }
+    // Fisher-Yates on the (px,py) pairs so the reveal speckles in rather than raster-scans.
+    for (let i = scanQueue.length / 2 - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const ai = i * 2, aj = j * 2;
+      const tx = scanQueue[ai], ty = scanQueue[ai + 1];
+      scanQueue[ai] = scanQueue[aj]; scanQueue[ai + 1] = scanQueue[aj + 1];
+      scanQueue[aj] = tx; scanQueue[aj + 1] = ty;
+    }
+    scanIdx = 0;
+  }
+
+  function scanStep(budget) {
+    let n = 0;
+    while (n < budget && scanIdx < scanQueue.length) {
+      const px = scanQueue[scanIdx], py = scanQueue[scanIdx + 1];
+      scanIdx += 2;
+      const [nx, ny] = toNorm(px + scanCell / 2, py + scanCell / 2);
+      if (nx * nx + ny * ny > 3.4) { n++; continue; } // skip the far corners, not interesting
+      const m = classify(nx, ny);
+      if (m >= 0) {
+        bgCtx.fillStyle = MAGNETS[m].glow + '0.16)';
+        bgCtx.fillRect(px, py, scanCell, scanCell);
+      }
+      n++;
+    }
+  }
+
+  // --- interactive / idle pendulums: real-time RK4, drawn with a fading trail ---
+  const pendulums = [];
+  const MAX_PENDULUMS = 10;
+
+  function dropPendulum(px, py) {
+    const [nx, ny] = toNorm(px, py);
+    if (nx * nx + ny * ny > 3.4) return;
+    pendulums.push({
+      x: nx, y: ny, vx: 0, vy: 0,
+      trail: [], age: 0, settled: false,
+    });
+    if (pendulums.length > MAX_PENDULUMS) pendulums.shift();
+  }
+
+  function stepPendulums(dt) {
+    const subDt = dt / 4;
+    for (const p of pendulums) {
+      if (p.settled) { p.age += dt; continue; }
+      let s = { x: p.x, y: p.y, vx: p.vx, vy: p.vy };
+      for (let k = 0; k < 4; k++) s = rk4Step(s, subDt);
+      p.x = s.x; p.y = s.y; p.vx = s.vx; p.vy = s.vy;
+      p.age += dt;
+      p.trail.push([p.x, p.y]);
+      if (p.trail.length > 140) p.trail.shift();
+      const speed = Math.hypot(p.vx, p.vy);
+      if ((speed < 0.015 && p.age > 1.2) || p.age > 14) p.settled = true;
+    }
+  }
+
+  function nearestMagnet(nx, ny) {
+    let best = -1, bestD = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const d = Math.hypot(MAGNETS[i].x - nx, MAGNETS[i].y - ny);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
+  function drawPendulums() {
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.lineCap = 'round';
+    for (const p of pendulums) {
+      const m = nearestMagnet(p.x, p.y);
+      const color = MAGNETS[m].color;
+      for (let i = 1; i < p.trail.length; i++) {
+        const a0 = p.trail[i - 1], a1 = p.trail[i];
+        const t = i / p.trail.length;
+        ctx.globalAlpha = t * 0.5 * (p.settled ? Math.max(0, 1 - p.age / 10) : 1);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.6;
+        const [sx0, sy0] = toScreen(a0[0], a0[1]);
+        const [sx1, sy1] = toScreen(a1[0], a1[1]);
+        ctx.beginPath();
+        ctx.moveTo(sx0, sy0);
+        ctx.lineTo(sx1, sy1);
+        ctx.stroke();
+      }
+      const fade = p.settled ? Math.max(0, 1 - p.age / 10) : 1;
+      if (fade > 0) {
+        const [sx, sy] = toScreen(p.x, p.y);
+        ctx.globalAlpha = fade;
+        const r = 4 + Math.min(1, Math.hypot(p.vx, p.vy) * 6);
+        const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r * 5);
+        grad.addColorStop(0, color + 'ee');
+        grad.addColorStop(1, color + '00');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r * 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1;
+    for (let i = pendulums.length - 1; i >= 0; i--) {
+      const p = pendulums[i];
+      if (p.settled && p.age > 10) pendulums.splice(i, 1);
+    }
+  }
+
+  function drawMagnets() {
+    ctx.globalCompositeOperation = 'lighter';
+    for (const m of MAGNETS) {
+      const [sx, sy] = toScreen(m.x, m.y);
+      const r = 9 * (SCALE / 300) + 7;
+      const grad = ctx.createRadialGradient(sx, sy, 0, sx, sy, r * 6);
+      grad.addColorStop(0, m.glow + '0.85)');
+      grad.addColorStop(0.3, m.glow + '0.3)');
+      grad.addColorStop(1, m.glow + '0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r * 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    dropPendulum(e.clientX, e.clientY);
+    lastActivity = performance.now();
+  });
+
+  let lastActivity = performance.now() - 5000;
+  let nextIdleDrop = performance.now() + 1500;
+
+  function maybeIdleDrop(now) {
+    if (now - lastActivity < 2500) return;
+    if (now < nextIdleDrop) return;
+    const a = Math.random() * Math.PI * 2;
+    const r = Math.random() * 1.5;
+    const [sx, sy] = toScreen(Math.cos(a) * r, Math.sin(a) * r);
+    dropPendulum(sx, sy);
+    nextIdleDrop = now + 1800 + Math.random() * 1400;
+  }
+
+  resize();
+  window.addEventListener('resize', resize);
+  // a couple of pendulums right away so the piece isn't inert on load
+  dropPendulum(CX + (Math.random() - 0.5) * SCALE, CY + (Math.random() - 0.5) * SCALE);
+
+  let last = performance.now();
+  const MAX_DT = 1 / 30;
+  let frame = 0;
+
+  function tick(now) {
+    const dt = Math.min(MAX_DT, Math.max(0, (now - last) / 1000));
+    last = now;
+
+    scanStep(26);
+    maybeIdleDrop(now);
+    stepPendulums(dt);
+
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(0,0,2,0.22)';
+    ctx.fillRect(0, 0, W, H);
+    drawPendulums();
+    drawMagnets();
+
+    if (frame % 15 === 0) {
+      const filled = Math.min(100, Math.round(100 * scanIdx / Math.max(1, scanQueue.length)));
+      paramsEl.textContent = `basin map ${filled}%\npendulums ${pendulums.length}`;
+    }
+    frame++;
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame((t) => { last = t; requestAnimationFrame(tick); });
+})();
+</script>
+
+</body>
+</html>
