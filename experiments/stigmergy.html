@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>stigmergy — midnightbandy</title>
+<meta name="description" content="a hand-rolled generalized Langton's ant (a turmite): a few ants sharing one rule table scrawl across a wrapped grid, turning a per-cell left/right rule into a highway, a snowflake, or a mess. click to drop an ant, r to reroll the rule, c to clear.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><path d=%22M50 18 L64 58 L50 48 L36 58 Z%22 fill=%22%2300f0ff%22/><circle cx=%2250%22 cy=%2278%22 r=%226%22 fill=%22%23ff2ed1%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; image-rendering: pixelated; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at 50% -10%, rgba(123,47,247,0.14), transparent 55%),
+                radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #bfefff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #6c7a99; text-shadow: none; max-width: 46ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #6c7a99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #45507a; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">stigmergy <span>//</span> midnightbandy</div>
+<div class="hud desc">a generalized Langton's ant, hand-rolled. a few ants share one rule — turn left or right depending on the color of the cell underfoot, then advance that color — and a one-line rule either builds a highway or grows a snowflake.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">click — drop an ant · r — reroll rule · c — clear grid</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  // --- pure automaton state: no DOM/canvas references below, so this block
+  // can be lifted verbatim into a Node harness. See the commit for the
+  // scratch script that pounded on it (bounds, state range, no NaN, and the
+  // classic "RL" rule's displacement settling into a straight line — the
+  // textbook Langton's-ant "highway" signature). ---
+
+  const DX = [0, 1, 0, -1]; // dir: 0 up, 1 right, 2 down, 3 left
+  const DY = [-1, 0, 1, 0];
+
+  // a curated handful of known-interesting rule strings (classic Langton's
+  // ant is "RL") plus fresh random ones each reroll, so every visit has a
+  // decent shot at either a highway or a symmetric growth, not just noise.
+  const CURATED_RULES = ['RL', 'LR', 'RRLL', 'LLRR', 'LRRRRRLLR', 'RRLLLRLLLRRR', 'LLRRRLRLRLLR'];
+
+  function randomRule() {
+    const n = 3 + Math.floor(Math.random() * 4); // 3..6
+    let s = '';
+    for (let i = 0; i < n; i++) s += Math.random() < 0.5 ? 'L' : 'R';
+    return s;
+  }
+
+  function pickRule() {
+    return Math.random() < 0.5
+      ? CURATED_RULES[(Math.random() * CURATED_RULES.length) | 0]
+      : randomRule();
+  }
+
+  function makeAnt(x, y, dir) {
+    return { x, y, dir };
+  }
+
+  // advances one ant by one step on `grid` (Uint8Array, values 0..rule.length-1).
+  // wraps toroidally so ants never run off the edge.
+  function stepAnt(ant, grid, cols, rows, rule) {
+    const idx = ant.y * cols + ant.x;
+    const state = grid[idx];
+    const turn = rule[state];
+    grid[idx] = (state + 1) % rule.length;
+    ant.dir = turn === 'L' ? (ant.dir + 3) & 3 : (ant.dir + 1) & 3;
+    ant.x = (ant.x + DX[ant.dir] + cols) % cols;
+    ant.y = (ant.y + DY[ant.dir] + rows) % rows;
+  }
+
+  // ---------- rendering state ----------
+  const CELL_PX = 5;
+  const STEPS_PER_ANT_PER_FRAME = 20;
+  const MAX_ANTS = 8;
+
+  const PALETTE = [
+    [0, 240, 255],    // cyan
+    [255, 46, 209],   // magenta
+    [179, 136, 255],  // violet
+    [90, 255, 196],   // mint
+  ];
+  const ANT_HUES = ['#00f0ff', '#ff2ed1', '#b388ff', '#5affc4', '#ffd166', '#ff5d7a', '#9dff5a', '#5a9dff'];
+
+  let W = 0, H = 0, cols = 0, rows = 0;
+  let grid, gridCanvas, gridCtx, imageData, pixels, colorRamp;
+  let rule = 'RL';
+  let ants = [];
+  let stepCount = 0;
+
+  function buildColorRamp(numStates) {
+    // state 0 stays black (background); states 1..n-1 sweep the neon palette.
+    const ramp = [[0, 0, 0]];
+    for (let s = 1; s < numStates; s++) {
+      const t = numStates > 2 ? (s - 1) / (numStates - 2) : 0;
+      const scaled = t * (PALETTE.length - 1);
+      const i0 = Math.floor(scaled), i1 = Math.min(PALETTE.length - 1, i0 + 1);
+      const f = scaled - i0;
+      const a = PALETTE[i0], b = PALETTE[i1];
+      ramp.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]);
+    }
+    return ramp;
+  }
+
+  function spawnAnts(n) {
+    ants = [];
+    const cx = cols >> 1, cy = rows >> 1;
+    for (let i = 0; i < n; i++) {
+      const ox = Math.floor((Math.random() - 0.5) * 6);
+      const oy = Math.floor((Math.random() - 0.5) * 6);
+      const x = ((cx + ox) % cols + cols) % cols;
+      const y = ((cy + oy) % rows + rows) % rows;
+      ants.push(makeAnt(x, y, (Math.random() * 4) | 0));
+    }
+  }
+
+  function resetGrid() {
+    grid.fill(0);
+    stepCount = 0;
+  }
+
+  function reroll() {
+    rule = pickRule();
+    colorRamp = buildColorRamp(rule.length);
+    resetGrid();
+    spawnAnts(1 + Math.floor(Math.random() * 4)); // 1..4
+  }
+
+  function rebuild() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    ctx.imageSmoothingEnabled = false;
+
+    cols = Math.max(60, Math.floor(W / CELL_PX));
+    rows = Math.max(40, Math.floor(H / CELL_PX));
+    grid = new Uint8Array(cols * rows);
+
+    gridCanvas = document.createElement('canvas');
+    gridCanvas.width = cols;
+    gridCanvas.height = rows;
+    gridCtx = gridCanvas.getContext('2d');
+    imageData = gridCtx.createImageData(cols, rows);
+    pixels = imageData.data;
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+
+    colorRamp = buildColorRamp(rule.length);
+    resetGrid();
+    spawnAnts(Math.max(1, ants.length || 2));
+  }
+
+  function clientToGrid(clientX, clientY) {
+    const gx = Math.min(cols - 1, Math.max(0, Math.floor((clientX / W) * cols)));
+    const gy = Math.min(rows - 1, Math.max(0, Math.floor((clientY / H) * rows)));
+    return [gx, gy];
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (ants.length >= MAX_ANTS) return;
+    const [gx, gy] = clientToGrid(e.clientX, e.clientY);
+    ants.push(makeAnt(gx, gy, (Math.random() * 4) | 0));
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r') reroll();
+    if (e.key === 'c') resetGrid();
+  });
+
+  window.addEventListener('resize', rebuild);
+
+  rule = pickRule();
+  rebuild();
+  spawnAnts(1 + Math.floor(Math.random() * 4));
+
+  // ---------- render ----------
+  function paint() {
+    for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+      const c = colorRamp[grid[i]];
+      pixels[p] = c[0]; pixels[p + 1] = c[1]; pixels[p + 2] = c[2];
+    }
+    gridCtx.putImageData(imageData, 0, 0);
+
+    ctx.fillStyle = '#020105';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.5;
+    ctx.filter = 'blur(4px)';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+    ctx.filter = 'none';
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+
+    // ants themselves, as bright dots over the trail they're leaving
+    ctx.globalCompositeOperation = 'lighter';
+    const sx = W / cols, sy = H / rows;
+    for (let i = 0; i < ants.length; i++) {
+      const a = ants[i];
+      ctx.fillStyle = ANT_HUES[i % ANT_HUES.length];
+      ctx.beginPath();
+      ctx.arc((a.x + 0.5) * sx, (a.y + 0.5) * sy, Math.max(2, sx * 0.9), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function frame() {
+    for (let i = 0; i < ants.length; i++) {
+      for (let s = 0; s < STEPS_PER_ANT_PER_FRAME; s++) stepAnt(ants[i], grid, cols, rows, rule);
+    }
+    stepCount += ants.length * STEPS_PER_ANT_PER_FRAME;
+
+    paint();
+
+    paramsEl.textContent =
+      'rule   ' + rule + '\n' +
+      'states ' + rule.length + '\n' +
+      'ants   ' + ants.length + '\n' +
+      'steps  ' + stepCount.toLocaleString();
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
