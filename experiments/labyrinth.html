@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>labyrinth — midnightbandy</title>
+<meta name="description" content="a perfect maze, grown edge by edge with a hand-rolled recursive backtracker, then solved live by a breadth-first flood that finds the one path through. click, tap, or press r to grow a new one.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><path d=%22M15 15 H50 V40 H85 V85 H50 V60 H15 Z%22 fill=%22none%22 stroke=%22%2300f0ff%22 stroke-width=%226%22/><circle cx=%2215%22 cy=%2215%22 r=%226%22 fill=%22%235affc4%22/><circle cx=%2250%22 cy=%2260%22 r=%226%22 fill=%22%23ff2ed1%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+  #bg { z-index: 0; }
+  #c { z-index: 1; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 45%, rgba(0,0,0,0.7) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #bfefff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #6c7a99; text-shadow: none; max-width: 46ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #6c7a99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #45507a; text-align: right; text-shadow: none; white-space: pre; }
+  .status { bottom: 60px; left: 29px; font-size: 10px; letter-spacing: 0.08em; color: #ffd166; text-shadow: 0 0 8px rgba(255,209,102,0.35); text-transform: uppercase; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="bg"></canvas>
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">labyrinth <span>//</span> midnightbandy</div>
+<div class="hud desc">a perfect maze, grown edge by edge with a hand-rolled recursive backtracker, then solved live by a breadth-first flood that finds the one path through. nobody drew the corridors — the algorithm dug them.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">click / tap — new maze · r — regrow</div>
+<div class="hud params" id="params"></div>
+<div class="hud status" id="status"></div>
+
+<script>
+(function () {
+  const bgCanvas = document.getElementById('bg');
+  const bgCtx = bgCanvas.getContext('2d');
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+  const statusEl = document.getElementById('status');
+
+  let W = 0, H = 0, DPR = Math.min(window.devicePixelRatio || 1, 2);
+
+  // --- wall bitmask directions: a bit is set when that wall is OPEN (carved through) ---
+  const N = 1, E = 2, S = 4, W_ = 8;
+  const DX = { [N]: 0, [E]: 1, [S]: 0, [W_]: -1 };
+  const DY = { [N]: -1, [E]: 0, [S]: 1, [W_]: 0 };
+  const OPPOSITE = { [N]: S, [E]: W_, [S]: N, [W_]: E };
+  const DIRS = [N, E, S, W_];
+
+  let cols = 0, rows = 0, cellSize = 0, originX = 0, originY = 0;
+  let cells = [];       // wall bitmask per cell
+  let visited = [];     // generation-time visited flags
+  let stack = [];       // carve stack
+  let carveEdges = [];  // ordered list of {a, b} edges in the order they were carved
+  let carveIdx = 0;     // how many carveEdges have been revealed so far
+
+  let phase = 'carving'; // 'carving' -> 'solving' -> 'done'
+  let bfsQueue = [];
+  let bfsHead = 0;
+  let bfsVisited = [];
+  let bfsParent = [];
+  let bfsRevealed = [];  // cells revealed so far, in BFS order, for drawing
+  let bfsRevealIdx = 0;
+  let solvePath = [];
+  let pathRevealIdx = 0;
+  let doneTimer = 0;
+  let totalSteps = 0;
+
+  const cellIndex = (x, y) => y * cols + x;
+  const cellX = (i) => i % cols;
+  const cellY = (i) => Math.floor(i / cols);
+
+  function resize() {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    bgCanvas.width = canvas.width = Math.floor(W * DPR);
+    bgCanvas.height = canvas.height = Math.floor(H * DPR);
+    bgCanvas.style.width = canvas.style.width = W + 'px';
+    bgCanvas.style.height = canvas.style.height = H + 'px';
+    bgCtx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    bgCtx.fillStyle = '#000';
+    bgCtx.fillRect(0, 0, W, H);
+    buildGrid();
+  }
+
+  function buildGrid() {
+    const target = Math.min(34, Math.max(16, Math.round(Math.min(W, H) / 28)));
+    cellSize = Math.max(14, Math.min(W, H) / target);
+    cols = Math.max(4, Math.floor((W - 40) / cellSize));
+    rows = Math.max(4, Math.floor((H - 40) / cellSize));
+    // cap total cells so very wide/ultrawide screens still animate briskly
+    while (cols * rows > 1800) { cellSize *= 1.08; cols = Math.max(4, Math.floor((W - 40) / cellSize)); rows = Math.max(4, Math.floor((H - 40) / cellSize)); }
+    originX = (W - cols * cellSize) / 2;
+    originY = (H - rows * cellSize) / 2;
+    startMaze();
+  }
+
+  function centerOf(i) {
+    const x = cellX(i), y = cellY(i);
+    return [originX + (x + 0.5) * cellSize, originY + (y + 0.5) * cellSize];
+  }
+
+  function startMaze() {
+    const n = cols * rows;
+    cells = new Array(n).fill(0);
+    visited = new Array(n).fill(false);
+    carveEdges = [];
+    carveIdx = 0;
+    bfsRevealed = [];
+    bfsRevealIdx = 0;
+    solvePath = [];
+    pathRevealIdx = 0;
+    doneTimer = 0;
+    phase = 'carving';
+    statusEl.textContent = 'growing';
+
+    const start = 0;
+    stack = [start];
+    visited[start] = true;
+
+    // generate instantly (it's cheap even for ~1800 cells); we only animate the *reveal*
+    while (stack.length) {
+      const cur = stack[stack.length - 1];
+      const cx = cellX(cur), cy = cellY(cur);
+      const options = [];
+      for (const d of DIRS) {
+        const nx = cx + DX[d], ny = cy + DY[d];
+        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+        const ni = cellIndex(nx, ny);
+        if (!visited[ni]) options.push({ d, ni });
+      }
+      if (options.length === 0) { stack.pop(); continue; }
+      const pick = options[Math.floor(Math.random() * options.length)];
+      cells[cur] |= pick.d;
+      cells[pick.ni] |= OPPOSITE[pick.d];
+      visited[pick.ni] = true;
+      carveEdges.push([cur, pick.ni]);
+      stack.push(pick.ni);
+    }
+    totalSteps = carveEdges.length;
+
+    bgCtx.fillStyle = '#000';
+    bgCtx.fillRect(0, 0, W, H);
+  }
+
+  function startSolve() {
+    phase = 'solving';
+    statusEl.textContent = 'solving';
+    const n = cols * rows;
+    const start = 0, end = n - 1;
+    bfsVisited = new Array(n).fill(false);
+    bfsParent = new Array(n).fill(-1);
+    bfsQueue = [start];
+    bfsVisited[start] = true;
+    bfsHead = 0;
+    bfsRevealed = [start];
+    bfsRevealIdx = 0;
+
+    while (bfsHead < bfsQueue.length) {
+      const cur = bfsQueue[bfsHead++];
+      if (cur === end) break;
+      const cx = cellX(cur), cy = cellY(cur);
+      for (const d of DIRS) {
+        if (!(cells[cur] & d)) continue;
+        const nx = cx + DX[d], ny = cy + DY[d];
+        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+        const ni = cellIndex(nx, ny);
+        if (bfsVisited[ni]) continue;
+        bfsVisited[ni] = true;
+        bfsParent[ni] = cur;
+        bfsQueue.push(ni);
+        bfsRevealed.push(ni);
+      }
+    }
+
+    solvePath = [];
+    if (bfsVisited[end]) {
+      let cur = end;
+      while (cur !== -1) { solvePath.push(cur); cur = bfsParent[cur]; }
+      solvePath.reverse();
+    }
+    pathRevealIdx = 0;
+  }
+
+  function drawMazeLayer() {
+    bgCtx.fillStyle = 'rgba(0,0,0,0.14)';
+    bgCtx.fillRect(0, 0, W, H);
+    bgCtx.lineCap = 'round';
+    bgCtx.strokeStyle = 'rgba(0,240,255,0.55)';
+    bgCtx.lineWidth = Math.max(1.5, cellSize * 0.1);
+    bgCtx.shadowColor = 'rgba(0,240,255,0.6)';
+    bgCtx.shadowBlur = 6;
+    bgCtx.beginPath();
+    for (let k = 0; k < carveIdx; k++) {
+      const [a, b] = carveEdges[k];
+      const [ax, ay] = centerOf(a);
+      const [bx, by] = centerOf(b);
+      bgCtx.moveTo(ax, ay);
+      bgCtx.lineTo(bx, by);
+    }
+    bgCtx.stroke();
+    bgCtx.shadowBlur = 0;
+  }
+
+  function drawFrontier() {
+    ctx.clearRect(0, 0, W, H);
+    // bfs-visited cells as a faint violet flood
+    ctx.fillStyle = 'rgba(179,136,255,0.5)';
+    for (let k = 0; k < bfsRevealIdx; k++) {
+      const [x, y] = centerOf(bfsRevealed[k]);
+      ctx.beginPath();
+      ctx.arc(x, y, Math.max(1.2, cellSize * 0.09), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // the resolved path, drawn thick and bright
+    if (pathRevealIdx > 1) {
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = '#ff2ed1';
+      ctx.shadowColor = 'rgba(255,46,209,0.85)';
+      ctx.shadowBlur = 12;
+      ctx.lineWidth = Math.max(2, cellSize * 0.22);
+      ctx.beginPath();
+      for (let k = 0; k < pathRevealIdx; k++) {
+        const [x, y] = centerOf(solvePath[k]);
+        if (k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+    drawMarkers();
+  }
+
+  function drawMarkers() {
+    const [sx, sy] = centerOf(0);
+    const [ex, ey] = centerOf(cols * rows - 1);
+    const r = Math.max(2.5, cellSize * 0.24);
+    ctx.fillStyle = '#5affc4';
+    ctx.shadowColor = 'rgba(90,255,196,0.8)';
+    ctx.shadowBlur = 10;
+    ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffd166';
+    ctx.shadowColor = 'rgba(255,209,102,0.8)';
+    ctx.beginPath(); ctx.arc(ex, ey, r, 0, Math.PI * 2); ctx.fill();
+    ctx.shadowBlur = 0;
+  }
+
+  let lastParamsUpdate = 0;
+  function updateParams(t) {
+    if (t - lastParamsUpdate < 120) return;
+    lastParamsUpdate = t;
+    const n = cols * rows;
+    let line2 = '';
+    if (phase === 'carving') line2 = `carved ${Math.min(carveIdx, totalSteps)}/${totalSteps}`;
+    else if (phase === 'solving') line2 = `flooded ${bfsRevealIdx}/${bfsQueue.length || n}`;
+    else line2 = `path ${solvePath.length} cells`;
+    paramsEl.textContent = `grid ${cols}x${rows}  cells ${n}\n${line2}`;
+  }
+
+  function frame(t) {
+    requestAnimationFrame(frame);
+
+    if (phase === 'carving') {
+      const step = Math.max(1, Math.ceil(totalSteps / 90));
+      carveIdx = Math.min(totalSteps, carveIdx + step);
+      drawMazeLayer();
+      if (carveIdx >= totalSteps) {
+        startSolve();
+      }
+    } else if (phase === 'solving') {
+      const target = bfsRevealed.length;
+      const step = Math.max(1, Math.ceil(target / 60));
+      bfsRevealIdx = Math.min(target, bfsRevealIdx + step);
+      if (bfsRevealIdx >= target) {
+        if (pathRevealIdx < solvePath.length) {
+          pathRevealIdx = Math.min(solvePath.length, pathRevealIdx + Math.max(1, Math.ceil(solvePath.length / 40)));
+        } else {
+          phase = 'done';
+          statusEl.textContent = 'solved';
+          doneTimer = t;
+        }
+      }
+      drawFrontier();
+    } else if (phase === 'done') {
+      drawFrontier();
+      if (t - doneTimer > 3200) startMaze();
+    }
+
+    updateParams(t);
+  }
+
+  function regenerate() { buildGrid(); }
+
+  window.addEventListener('resize', () => { clearTimeout(window.__lrz); window.__lrz = setTimeout(resize, 150); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'r' || e.key === 'R') regenerate(); });
+  window.addEventListener('pointerdown', (e) => { if (e.target.closest('.back')) return; regenerate(); });
+
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
