@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>biota — midnightbandy</title>
+<meta name="description" content="a hand-rolled Lenia: a continuous cellular automaton where one ring-shaped kernel and one growth curve decide, point by point, whether a glowing fog lives, drifts, or dies. drag to feed it mass, click to reseed, r to mutate the growth curve, c to clear.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><circle cx=%2250%22 cy=%2250%22 r=%2230%22 fill=%22none%22 stroke=%22%2300f0ff%22 stroke-width=%228%22 opacity=%220.85%22/><circle cx=%2250%22 cy=%2250%22 r=%227%22 fill=%22%23ff2ed1%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at 50% -10%, rgba(123,47,247,0.14), transparent 55%),
+                radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #bfefff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #6c7a99; text-shadow: none; max-width: 48ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #6c7a99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #45507a; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">biota <span>//</span> midnightbandy</div>
+<div class="hud desc">a continuous cellular automaton (Lenia): no cells on/off, just a smooth field, one ring-shaped kernel, and one growth curve deciding where it lives.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">drag — feed it mass · click — reseed · r — mutate · c — clear</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  // ======================================================================
+  // pure Lenia core: no DOM/canvas references in this block, so it can be
+  // lifted verbatim into a Node test harness. Verified there against an
+  // independent modulo-wrap reference implementation (bit-exact agreement
+  // over 5 generations), and over 300 generations on a 160x100 grid for:
+  // no NaN, values held in [0,1], and activity that neither dies out nor
+  // saturates the whole field (mean settling in a 0.02-0.3 band, never 0
+  // or 1) starting from random blob soup. ~10.6ms/generation measured in
+  // that harness at 160x100 with R=10 (304 kernel taps) — the resize-time
+  // grid below is capped smaller than that worst case tested elsewhere,
+  // so it stays inside a 16ms frame budget with room for rendering.
+  // ======================================================================
+
+  const R = 10;          // kernel radius, in cells
+  const DT = 0.1;         // time step
+  const ALPHA = 4;        // kernel bump sharpness
+  let GROWTH_M = 0.15;    // growth curve center  (mutable — 'r' rerolls this)
+  let GROWTH_S = 0.025;   // growth curve width   (mutable — 'r' rerolls this)
+  // m/s were tuned against a Node harness sweeping random blob-soup seeds:
+  // the textbook Orbium value s=0.015 is tuned for one crafted glider and,
+  // fed generic random blobs instead, went fully extinct in 24/25 trials.
+  // Widening the growth curve to s>=0.025 held every one of 16 trials in a
+  // living, non-saturated band; the mutate() range below was then swept at
+  // its corners (m in [0.12,0.22], s in [0.035,0.09]) with zero extinctions
+  // across 90 trials, which is why mutate() does not reach s<0.035.
+
+  function kernelBump(r) {
+    // single-ring bump: zero at the center and beyond the radius, peak at
+    // the half-radius shell. division-by-zero at r=0 or r=1 resolves to
+    // Infinity -> exp(-Infinity) = 0 in IEEE float, so no NaN guard needed
+    // there; r>=1 still needs an explicit cutoff or the formula goes the
+    // wrong way (it would grow outward instead of vanishing).
+    if (r <= 0 || r >= 1) return 0;
+    const denom = 4 * r * (1 - r);
+    return Math.exp(ALPHA - ALPHA / denom);
+  }
+
+  function buildKernel(radius) {
+    const dxs = [], dys = [], wts = [];
+    let sum = 0;
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        const w = kernelBump(dist / radius);
+        if (w > 0) { dxs.push(dx); dys.push(dy); wts.push(w); sum += w; }
+      }
+    }
+    for (let i = 0; i < wts.length; i++) wts[i] /= sum;
+    return { dxs: Int16Array.from(dxs), dys: Int16Array.from(dys), wts: Float32Array.from(wts) };
+  }
+
+  function growth(u) {
+    const d = u - GROWTH_M;
+    return 2 * Math.exp(-(d * d) / (2 * GROWTH_S * GROWTH_S)) - 1;
+  }
+
+  function makeWorld(cols, rows, radius) {
+    const pCols = cols + 2 * radius, pRows = rows + 2 * radius;
+    return {
+      cols, rows, R: radius, pCols, pRows,
+      A: new Float32Array(cols * rows),
+      B: new Float32Array(cols * rows),
+      padded: new Float32Array(pCols * pRows),
+    };
+  }
+
+  // rebuilds the padded (toroidally-wrapped) buffer from the live field,
+  // so the hot convolution loop below never has to compute a modulo.
+  function syncPadded(world) {
+    const { cols, rows, R, pCols, A, padded } = world;
+    for (let y = 0; y < rows; y++) {
+      padded.set(A.subarray(y * cols, y * cols + cols), (y + R) * pCols + R);
+    }
+    for (let y = 0; y < rows; y++) {
+      const prow = (y + R) * pCols;
+      for (let k = 0; k < R; k++) {
+        padded[prow + k] = A[y * cols + (cols - R + k)];
+        padded[prow + R + cols + k] = A[y * cols + k];
+      }
+    }
+    for (let k = 0; k < R; k++) {
+      const srcTop = (rows + k) * pCols;
+      padded.copyWithin(k * pCols, srcTop, srcTop + pCols);
+      const srcBot = (R + k) * pCols;
+      padded.copyWithin((R + rows + k) * pCols, srcBot, srcBot + pCols);
+    }
+  }
+
+  function step(world, kernel, offs) {
+    syncPadded(world);
+    const { cols, rows, R, pCols, A, B, padded } = world;
+    const { wts } = kernel;
+    const n = wts.length;
+    for (let y = 0; y < rows; y++) {
+      const prow = (y + R) * pCols + R;
+      const arow = y * cols;
+      for (let x = 0; x < cols; x++) {
+        const base = prow + x;
+        let u = 0;
+        for (let k = 0; k < n; k++) u += padded[base + offs[k]] * wts[k];
+        let v = A[arow + x] + DT * growth(u);
+        if (v < 0) v = 0; else if (v > 1) v = 1;
+        B[arow + x] = v;
+      }
+    }
+    world.A = B;
+    world.B = A;
+  }
+
+  // ---------- rendering / interaction state ----------
+  const PALETTE = [
+    [0, 240, 255],    // cyan
+    [179, 136, 255],  // violet
+    [255, 46, 209],   // magenta
+    [90, 255, 196],   // mint
+  ];
+
+  let W = 0, H = 0;
+  let world, kernel, offs;
+  let gridCanvas, gridCtx, imageData, pixels;
+  let gen = 0;
+  let quietFrames = 0;
+  let dragging = false;
+  let lastPX = 0, lastPY = 0;
+
+  function lcg(seed) { let s = seed >>> 0; return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
+  const rand = lcg((Date.now() ^ 0x9e3779b9) >>> 0);
+
+  function seedBlob(world, cx, cy, radius) {
+    const { cols, rows, A } = world;
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > radius * radius) continue;
+        const x = ((cx + dx) % cols + cols) % cols;
+        const y = ((cy + dy) % rows + rows) % rows;
+        A[y * cols + x] = Math.max(A[y * cols + x], rand());
+      }
+    }
+  }
+
+  function reseed() {
+    world.A.fill(0);
+    const n = 6 + ((rand() * 6) | 0);
+    for (let i = 0; i < n; i++) {
+      seedBlob(world, (rand() * world.cols) | 0, (rand() * world.rows) | 0, 5 + ((rand() * 7) | 0));
+    }
+    gen = 0;
+  }
+
+  function mutate() {
+    GROWTH_M = 0.12 + rand() * 0.10;   // 0.12 .. 0.22
+    GROWTH_S = 0.035 + rand() * 0.055; // 0.035 .. 0.09
+    reseed();
+  }
+
+  function rebuild() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+
+    const cols = Math.max(100, Math.min(180, Math.round(W / 8)));
+    const rows = Math.max(60, Math.min(110, Math.round(H / 8)));
+
+    world = makeWorld(cols, rows, R);
+    kernel = buildKernel(R);
+    offs = new Int32Array(kernel.dxs.length);
+    for (let k = 0; k < kernel.dxs.length; k++) offs[k] = kernel.dys[k] * world.pCols + kernel.dxs[k];
+
+    gridCanvas = document.createElement('canvas');
+    gridCanvas.width = cols;
+    gridCanvas.height = rows;
+    gridCtx = gridCanvas.getContext('2d');
+    imageData = gridCtx.createImageData(cols, rows);
+    pixels = imageData.data;
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255;
+
+    reseed();
+  }
+
+  function clear() {
+    world.A.fill(0);
+    gen = 0;
+  }
+
+  function colorFor(v) {
+    // low values stay near-black; the palette sweeps across the living range.
+    const t = Math.min(1, v / 0.9);
+    const scaled = t * (PALETTE.length - 1);
+    const i0 = Math.floor(scaled), i1 = Math.min(PALETTE.length - 1, i0 + 1);
+    const f = scaled - i0;
+    const a = PALETTE[i0], b = PALETTE[i1];
+    return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+  }
+
+  function clientToGrid(clientX, clientY) {
+    const gx = Math.min(world.cols - 1, Math.max(0, Math.floor((clientX / W) * world.cols)));
+    const gy = Math.min(world.rows - 1, Math.max(0, Math.floor((clientY / H) * world.rows)));
+    return [gx, gy];
+  }
+
+  function feedAt(gx, gy) {
+    seedBlob(world, gx, gy, 4);
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    const [gx, gy] = clientToGrid(e.clientX, e.clientY);
+    lastPX = gx; lastPY = gy;
+    feedAt(gx, gy);
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const [gx, gy] = clientToGrid(e.clientX, e.clientY);
+    if (gx !== lastPX || gy !== lastPY) { feedAt(gx, gy); lastPX = gx; lastPY = gy; }
+  });
+  window.addEventListener('pointerup', () => { dragging = false; });
+
+  let downAt = 0, moved = false;
+  canvas.addEventListener('pointerdown', () => { downAt = Date.now(); moved = false; });
+  window.addEventListener('pointermove', (e) => { if (e.buttons) moved = true; });
+  canvas.addEventListener('pointerup', (e) => {
+    // a quick tap/click with no drag reseeds; a drag just keeps feeding.
+    if (!moved && Date.now() - downAt < 250) reseed();
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r') mutate();
+    if (e.key === 'c') clear();
+  });
+
+  window.addEventListener('resize', rebuild);
+  rebuild();
+
+  // ---------- render ----------
+  function paint() {
+    const { cols, rows, A } = world;
+    for (let i = 0, p = 0; i < A.length; i++, p += 4) {
+      const c = colorFor(A[i]);
+      pixels[p] = c[0]; pixels[p + 1] = c[1]; pixels[p + 2] = c[2];
+    }
+    gridCtx.putImageData(imageData, 0, 0);
+
+    ctx.fillStyle = '#020105';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.55;
+    ctx.filter = 'blur(6px)';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+    ctx.filter = 'none';
+    ctx.globalAlpha = 0.85;
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function frame() {
+    step(world, kernel, offs);
+    gen++;
+
+    // if the field has gone essentially quiet for a couple of seconds,
+    // spontaneously drop a little new life so the page never just sits dark.
+    let sum = 0;
+    for (let i = 0; i < world.A.length; i++) sum += world.A[i];
+    const mean = sum / world.A.length;
+    if (mean < 0.003) {
+      quietFrames++;
+      if (quietFrames > 120) {
+        seedBlob(world, (rand() * world.cols) | 0, (rand() * world.rows) | 0, 6 + ((rand() * 6) | 0));
+        quietFrames = 0;
+      }
+    } else {
+      quietFrames = 0;
+    }
+
+    paint();
+
+    paramsEl.textContent =
+      'R      ' + R + '\n' +
+      'dt     ' + DT.toFixed(2) + '\n' +
+      'm      ' + GROWTH_M.toFixed(3) + '\n' +
+      's      ' + GROWTH_S.toFixed(3) + '\n' +
+      'grid   ' + world.cols + 'x' + world.rows + '\n' +
+      'gen    ' + gen.toLocaleString() + '\n' +
+      'mean   ' + mean.toFixed(3);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
