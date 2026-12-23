@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>loom — midnightbandy</title>
+<meta name="description" content="a hand-rolled Truchet-tile weave: quarter-circle tiles stitch edge to edge into closed loops and dead-ended paths, and pulses of light run those tracks forever, bouncing at the ends. move to stir a glow under the cursor, click to reroll the weave.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><path d=%22M20 20 Q50 20 50 50 Q50 80 80 80%22 stroke=%22%2300f0ff%22 stroke-width=%228%22 fill=%22none%22/><path d=%22M20 80 Q20 50 50 50 Q80 50 80 20%22 stroke=%22%23ff2ed1%22 stroke-width=%228%22 fill=%22none%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at 50% -10%, rgba(123,47,247,0.14), transparent 55%),
+                radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #bfefff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #6c7a99; text-shadow: none; max-width: 46ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #6c7a99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #45507a; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">loom <span>//</span> midnightbandy</div>
+<div class="hud desc">a hand-rolled Truchet-tile weave. every tile is one of two quarter-circle pairs, chosen at random, and where they meet edge to edge they stitch into closed loops and dead-ended paths. light runs those tracks forever, bouncing at the ends.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">move — stir a glow · click — reroll the weave</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  // ======================================================================
+  // pure weave logic: no DOM/canvas references below buildWeave/stepPulse/
+  // arcPoint, so this block was lifted verbatim into a Node harness and
+  // pounded on before anything was drawn — see the commit message for what
+  // was actually checked (port-degree bounds, dead-end counts, t/dir
+  // invariants over tens of thousands of steps, no NaN from arcPoint).
+  // ======================================================================
+
+  // a tile is type 0 (pairs N-W and S-E) or type 1 (pairs N-E and S-W).
+  const SIDE_PAIRS = {
+    0: [['N', 'W'], ['S', 'E']],
+    1: [['N', 'E'], ['S', 'W']],
+  };
+
+  // identifies the shared edge a tile side sits on, so two tiles that
+  // touch along that edge resolve to the same key.
+  function portKey(side, x, y) {
+    if (side === 'N') return 'h:' + x + ':' + y;
+    if (side === 'S') return 'h:' + x + ':' + (y + 1);
+    if (side === 'W') return 'v:' + x + ':' + y;
+    return 'v:' + (x + 1) + ':' + y; // 'E'
+  }
+
+  function buildArcs(cols, rows, types) {
+    const arcs = [];
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const type = types[y * cols + x];
+        const pairs = SIDE_PAIRS[type];
+        for (let p = 0; p < 2; p++) {
+          const sideA = pairs[p][0], sideB = pairs[p][1];
+          arcs.push({
+            x, y, type, pairIndex: p,
+            keyA: portKey(sideA, x, y),
+            keyB: portKey(sideB, x, y),
+          });
+        }
+      }
+    }
+    return arcs;
+  }
+
+  function buildAdjacency(arcs) {
+    const map = new Map();
+    for (let i = 0; i < arcs.length; i++) {
+      const a = arcs[i];
+      if (!map.has(a.keyA)) map.set(a.keyA, []);
+      if (!map.has(a.keyB)) map.set(a.keyB, []);
+      map.get(a.keyA).push(i);
+      map.get(a.keyB).push(i);
+    }
+    return map;
+  }
+
+  // the arc on the other side of a shared port, or -1 at a dead end (the
+  // port belongs to only this one arc — a grid boundary).
+  function otherArcAt(adjacency, key, excludeIdx) {
+    const list = adjacency.get(key);
+    if (!list || list.length < 2) return -1;
+    return list[0] === excludeIdx ? list[1] : list[0];
+  }
+
+  // advances a pulse along the track. dir=+1 means running keyA->keyB as
+  // t goes 0->1; dir=-1 means keyB->keyA as t goes 1->0. at a junction it
+  // steps onto the connected arc, entering at whichever side the shared
+  // port is; at a dead end it reverses in place (bounces).
+  function stepPulse(pulse, arcs, adjacency, speed) {
+    const a = arcs[pulse.arc];
+    let t = pulse.t + pulse.dir * speed;
+
+    if (pulse.dir > 0 && t >= 1) {
+      const overflow = t - 1;
+      const next = otherArcAt(adjacency, a.keyB, pulse.arc);
+      if (next === -1) { pulse.dir = -1; pulse.t = 1 - overflow; return; }
+      const nb = arcs[next];
+      if (nb.keyA === a.keyB) { pulse.arc = next; pulse.dir = 1; pulse.t = overflow; }
+      else { pulse.arc = next; pulse.dir = -1; pulse.t = 1 - overflow; }
+      return;
+    }
+    if (pulse.dir < 0 && t <= 0) {
+      const overflow = -t;
+      const next = otherArcAt(adjacency, a.keyA, pulse.arc);
+      if (next === -1) { pulse.dir = 1; pulse.t = overflow; return; }
+      const nb = arcs[next];
+      if (nb.keyB === a.keyA) { pulse.arc = next; pulse.dir = -1; pulse.t = 1 - overflow; }
+      else { pulse.arc = next; pulse.dir = 1; pulse.t = overflow; }
+      return;
+    }
+    pulse.t = t;
+  }
+
+  // pixel position of a point along an arc, in tile-local space (0..cell
+  // on each axis), for a given 0..1 progress from keyA-side to keyB-side.
+  function arcGeometry(arc, cell) {
+    const r = cell / 2;
+    if (arc.type === 0 && arc.pairIndex === 0) return { cx: 0, cy: 0, a0: 0, a1: Math.PI / 2, r };
+    if (arc.type === 0 && arc.pairIndex === 1) return { cx: cell, cy: cell, a0: Math.PI, a1: 1.5 * Math.PI, r };
+    if (arc.type === 1 && arc.pairIndex === 0) return { cx: cell, cy: 0, a0: Math.PI, a1: Math.PI / 2, r };
+    return { cx: 0, cy: cell, a0: 0, a1: -Math.PI / 2, r }; // type 1, pairIndex 1
+  }
+
+  function arcPoint(arc, t, cell) {
+    const g = arcGeometry(arc, cell);
+    const ang = g.a0 + (g.a1 - g.a0) * t;
+    return {
+      x: arc.x * cell + g.cx + g.r * Math.cos(ang),
+      y: arc.y * cell + g.cy + g.r * Math.sin(ang),
+    };
+  }
+
+  // connected components of the arc graph, classified as closed loops
+  // (every port on the component has a partner) or open paths (exactly
+  // two dead-end ports) — used only for the HUD stat line.
+  function classifyComponents(arcs, adjacency) {
+    const seen = new Uint8Array(arcs.length);
+    let loops = 0, paths = 0;
+    for (let start = 0; start < arcs.length; start++) {
+      if (seen[start]) continue;
+      const stack = [start];
+      seen[start] = 1;
+      let deadEnds = 0;
+      while (stack.length) {
+        const i = stack.pop();
+        const a = arcs[i];
+        for (const key of [a.keyA, a.keyB]) {
+          const next = otherArcAt(adjacency, key, i);
+          if (next === -1) { deadEnds++; continue; }
+          if (!seen[next]) { seen[next] = 1; stack.push(next); }
+        }
+      }
+      if (deadEnds > 0) paths++; else loops++;
+    }
+    return { loops, paths };
+  }
+
+  function buildWeave(cols, rows) {
+    const types = new Uint8Array(cols * rows);
+    for (let i = 0; i < types.length; i++) types[i] = Math.random() < 0.5 ? 0 : 1;
+    const arcs = buildArcs(cols, rows, types);
+    const adjacency = buildAdjacency(arcs);
+    const { loops, paths } = classifyComponents(arcs, adjacency);
+    return { arcs, adjacency, loops, paths };
+  }
+
+  function spawnPulses(count, arcCount) {
+    const pulses = [];
+    for (let i = 0; i < count; i++) {
+      pulses.push({
+        arc: (Math.random() * arcCount) | 0,
+        dir: Math.random() < 0.5 ? 1 : -1,
+        t: Math.random(),
+        color: PALETTE[i % PALETTE.length],
+      });
+    }
+    return pulses;
+  }
+
+  // ---------------------------------------------------------------------
+  // rendering state
+  // ---------------------------------------------------------------------
+  const CELL = 46;
+  const SPEED = 0.028;
+  const PALETTE = ['#00f0ff', '#ff2ed1', '#b388ff', '#5affc4'];
+
+  let W = 0, H = 0, cols = 0, rows = 0;
+  let weave, trackPath, pulses;
+  let mouse = { x: -9999, y: -9999, active: false };
+  let lastSpawnX = -9999, lastSpawnY = -9999;
+
+  function buildTrackPath() {
+    const path = new Path2D();
+    for (const arc of weave.arcs) {
+      const g = arcGeometry(arc, CELL);
+      const cx = arc.x * CELL + g.cx, cy = arc.y * CELL + g.cy;
+      const start = arcPoint(arc, 0, CELL);
+      path.moveTo(start.x, start.y);
+      path.arc(cx, cy, g.r, g.a0, g.a1, g.a1 < g.a0);
+    }
+    return path;
+  }
+
+  function rebuild() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.round(W * dpr);
+    canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    cols = Math.max(4, Math.ceil(W / CELL) + 1);
+    rows = Math.max(4, Math.ceil(H / CELL) + 1);
+
+    weave = buildWeave(cols, rows);
+    trackPath = buildTrackPath();
+    const pulseCount = Math.min(170, Math.max(16, Math.ceil(weave.arcs.length / 6)));
+    pulses = spawnPulses(pulseCount, weave.arcs.length);
+  }
+
+  function clientToLocal(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return { x: clientX - rect.left, y: clientY - rect.top };
+  }
+
+  canvas.addEventListener('pointerdown', () => rebuild());
+
+  canvas.addEventListener('pointermove', (e) => {
+    const p = clientToLocal(e.clientX, e.clientY);
+    mouse.x = p.x; mouse.y = p.y; mouse.active = true;
+
+    const dx = p.x - lastSpawnX, dy = p.y - lastSpawnY;
+    if (dx * dx + dy * dy > 90 * 90 && pulses.length < 170) {
+      const tx = Math.min(cols - 1, Math.max(0, Math.floor(p.x / CELL)));
+      const ty = Math.min(rows - 1, Math.max(0, Math.floor(p.y / CELL)));
+      const candidates = [];
+      for (let i = 0; i < weave.arcs.length; i++) {
+        if (weave.arcs[i].x === tx && weave.arcs[i].y === ty) candidates.push(i);
+      }
+      if (candidates.length) {
+        pulses.push({
+          arc: candidates[(Math.random() * candidates.length) | 0],
+          dir: Math.random() < 0.5 ? 1 : -1,
+          t: Math.random(),
+          color: PALETTE[(Math.random() * PALETTE.length) | 0],
+        });
+      }
+      lastSpawnX = p.x; lastSpawnY = p.y;
+    }
+  });
+
+  canvas.addEventListener('pointerleave', () => { mouse.active = false; });
+  window.addEventListener('resize', rebuild);
+
+  rebuild();
+
+  // ---------------------------------------------------------------------
+  // render
+  // ---------------------------------------------------------------------
+  function paint() {
+    ctx.fillStyle = 'rgba(2,1,6,0.22)';
+    ctx.fillRect(0, 0, W, H);
+
+    if (mouse.active) {
+      const grad = ctx.createRadialGradient(mouse.x, mouse.y, 0, mouse.x, mouse.y, 160);
+      grad.addColorStop(0, 'rgba(123,47,247,0.10)');
+      grad.addColorStop(1, 'rgba(123,47,247,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(mouse.x - 160, mouse.y - 160, 320, 320);
+    }
+
+    ctx.strokeStyle = 'rgba(80,100,150,0.4)';
+    ctx.lineWidth = 1.3;
+    ctx.stroke(trackPath);
+
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.filter = 'blur(5px)';
+    ctx.globalAlpha = 0.6;
+    for (const p of pulses) {
+      const pos = arcPoint(weave.arcs[p.arc], p.t, CELL);
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.filter = 'none';
+    ctx.globalAlpha = 1;
+    for (const p of pulses) {
+      const pos = arcPoint(weave.arcs[p.arc], p.t, CELL);
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function frame() {
+    for (const p of pulses) stepPulse(p, weave.arcs, weave.adjacency, SPEED);
+    paint();
+
+    paramsEl.textContent =
+      'tiles  ' + (cols * rows).toLocaleString() + '\n' +
+      'loops  ' + weave.loops + '\n' +
+      'paths  ' + weave.paths + '\n' +
+      'pulses ' + pulses.length;
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
