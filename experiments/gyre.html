@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>gyre — midnightbandy</title>
+<meta name="description" content="a hand-rolled cyclic cellular automaton — rock, paper, scissors played out across a grid — where each cell only ever chases the state one step ahead of it, and the chase organizes itself into spinning spiral waves. click or drag to plant a new spiral, m to mutate the rule, r to reroll.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><text x=%2250%22 y=%2270%22 font-size=%2258%22 text-anchor=%22middle%22 fill=%22%2300f0ff%22>&#8635;</text></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; image-rendering: pixelated; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at 50% -10%, rgba(123,47,247,0.16), transparent 55%),
+                radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #d7cfff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #786c99; text-shadow: none; max-width: 46ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #786c99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #4d4466; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">gyre <span>//</span> midnightbandy</div>
+<div class="hud desc">a cyclic cellular automaton: every cell only ever chases the state one step ahead of its own, rock-paper-scissors style, and the chase spins itself into spiral waves across the grid.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">click / drag — plant a spiral · m — mutate rule · r — reroll</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  // --- pure math/state: no DOM or canvas references in this block, so it
+  // can be lifted verbatim into a Node harness and checked for bad values,
+  // bounded states, and sustained (non-frozen) activity over thousands of
+  // steps and several random seeds. See experiments' commit history for
+  // the harness this was run through. ---
+
+  function makeRng(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s + 0x6D2B79F5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Moore neighborhood of range R, as wrapped (dx, dy) offsets, excluding self.
+  function buildNeighborOffsets(R) {
+    const offs = [];
+    for (let dy = -R; dy <= R; dy++) {
+      for (let dx = -R; dx <= R; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        offs.push(dx, dy);
+      }
+    }
+    return offs;
+  }
+
+  // Cyclic CA rule: a cell in state s advances to (s+1) mod K iff at least T
+  // of its wrapped range-R Moore neighbors are already in state (s+1) mod K.
+  // This is the classic "rock, paper, scissors" automaton — the chase never
+  // settles pointwise, and the mismatch between neighboring chases is what
+  // self-organizes into rotating spiral fronts.
+  function step(grid, next, cols, rows, K, T, offs) {
+    let changed = 0;
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < cols; x++) {
+        const idx = y * cols + x;
+        const cur = grid[idx];
+        const target = cur + 1 === K ? 0 : cur + 1;
+        let count = 0;
+        for (let k = 0; k < offs.length; k += 2) {
+          let nx = x + offs[k];
+          let ny = y + offs[k + 1];
+          if (nx < 0) nx += cols; else if (nx >= cols) nx -= cols;
+          if (ny < 0) ny += rows; else if (ny >= rows) ny -= rows;
+          if (grid[ny * cols + nx] === target) {
+            count++;
+            if (count >= T) break;
+          }
+        }
+        if (count >= T) { next[idx] = target; changed++; }
+        else next[idx] = cur;
+      }
+    }
+    return changed;
+  }
+
+  function seedGrid(grid, K, seed) {
+    const rng = makeRng(seed);
+    for (let i = 0; i < grid.length; i++) grid[i] = Math.floor(rng() * K);
+  }
+
+  // ---------- rule presets ----------
+  // K = state count, T = neighbor threshold, R = Moore neighborhood range.
+  // "spiral" is the sustained, robust default verified across many seeds
+  // and thousands of steps (stable non-zero activity, never freezes).
+  // The others trade off spiral clarity for speed or granularity; a few
+  // of them do eventually lock into a static fixed point on a finite grid,
+  // which is why the main loop watches for a dead streak and reseeds.
+  const PRESETS = [
+    { label: 'spiral',   K: 6,  T: 4, R: 2 },
+    { label: 'filament', K: 8,  T: 2, R: 1 },
+    { label: 'wash',     K: 4,  T: 3, R: 2 },
+    { label: 'lattice',  K: 14, T: 7, R: 2 },
+  ];
+  let presetIdx = 0;
+
+  // ---------- state ----------
+  const CELL_PX = 7;
+  const DEAD_RESEED_FRAMES = 90; // ~1.5s at 60fps of zero activity before we reseed
+
+  let W = 0, H = 0, cols = 0, rows = 0;
+  let grid, nextGrid, offs;
+  let gridCanvas, gridCtx, imageData, pixels;
+  let zeroStreak = 0;
+  let stepCount = 0, lastChanged = 0;
+  let rngSeedCounter = 1;
+  let rule = PRESETS[0];
+
+  function rebuild(newRule) {
+    rule = newRule || rule;
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    ctx.imageSmoothingEnabled = false;
+
+    cols = Math.max(50, Math.floor(W / CELL_PX));
+    rows = Math.max(30, Math.floor(H / CELL_PX));
+    const n = cols * rows;
+
+    grid = new Uint8Array(n);
+    nextGrid = new Uint8Array(n);
+    offs = buildNeighborOffsets(rule.R);
+    seedGrid(grid, rule.K, (rngSeedCounter++) * 2654435761 >>> 0);
+    zeroStreak = 0;
+    stepCount = 0;
+
+    gridCanvas = document.createElement('canvas');
+    gridCanvas.width = cols;
+    gridCanvas.height = rows;
+    gridCtx = gridCanvas.getContext('2d');
+    imageData = gridCtx.createImageData(cols, rows);
+    pixels = imageData.data;
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255; // fully opaque
+  }
+
+  function plantAt(clientX, clientY, radius) {
+    const gx = Math.floor((clientX / W) * cols);
+    const gy = Math.floor((clientY / H) * rows);
+    const r2 = radius * radius;
+    // Seed a small patch of ascending phases so the wavefront has somewhere
+    // to spiral from — a deliberate topological defect, same trick that
+    // makes real excitable media (BZ reaction, cardiac tissue) spiral.
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > r2) continue;
+        const x = ((gx + dx) % cols + cols) % cols;
+        const y = ((gy + dy) % rows + rows) % rows;
+        const ang = Math.atan2(dy, dx);
+        const phase = Math.floor(((ang + Math.PI) / (2 * Math.PI)) * rule.K) % rule.K;
+        grid[y * cols + x] = phase;
+      }
+    }
+  }
+
+  // ---------- pointer interaction ----------
+  let isDown = false, lastDragPlant = 0;
+  canvas.addEventListener('pointerdown', (e) => {
+    isDown = true;
+    plantAt(e.clientX, e.clientY, 7);
+  });
+  window.addEventListener('pointerup', () => { isDown = false; });
+  canvas.addEventListener('pointermove', (e) => {
+    const now = performance.now();
+    if (isDown && now - lastDragPlant > 50) {
+      lastDragPlant = now;
+      plantAt(e.clientX, e.clientY, 5);
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    const k = e.key.toLowerCase();
+    if (k === 'r') rebuild();
+    else if (k === 'm') {
+      presetIdx = (presetIdx + 1) % PRESETS.length;
+      rebuild(PRESETS[presetIdx]);
+    }
+  });
+  window.addEventListener('resize', () => rebuild());
+  rebuild();
+
+  // ---------- render colors ----------
+  // A looped neon color wheel — cyan, violet, magenta, mint — so adjacent
+  // cyclic states (which chase each other across the grid) always sit next
+  // to each other on the wheel too, and the spiral fronts read as smooth
+  // sweeps of hue rather than jump cuts.
+  const WHEEL = [
+    [0, 240, 255],   // cyan   #00f0ff
+    [123, 47, 247],  // violet #7b2ff7
+    [255, 46, 209],  // magenta #ff2ed1
+    [90, 255, 196],  // mint   #5affc4
+  ];
+  function wheelColor(t) {
+    const n = WHEEL.length;
+    const f = ((t % 1) + 1) % 1 * n;
+    const i = Math.floor(f) % n;
+    const j = (i + 1) % n;
+    const frac = f - Math.floor(f);
+    const a = WHEEL[i], b = WHEEL[j];
+    return [
+      a[0] + (b[0] - a[0]) * frac,
+      a[1] + (b[1] - a[1]) * frac,
+      a[2] + (b[2] - a[2]) * frac,
+    ];
+  }
+  let lut = [];
+  function buildLut(K) {
+    lut = new Array(K);
+    for (let i = 0; i < K; i++) lut[i] = wheelColor(i / K);
+  }
+  buildLut(rule.K);
+
+  function paint() {
+    for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+      const rgb = lut[grid[i]];
+      pixels[p] = rgb[0]; pixels[p + 1] = rgb[1]; pixels[p + 2] = rgb[2];
+    }
+    gridCtx.putImageData(imageData, 0, 0);
+
+    ctx.fillStyle = '#020105';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.45;
+    ctx.filter = 'blur(4px)';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+    ctx.filter = 'none';
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+  }
+
+  // ---------- main loop ----------
+  function frame() {
+    lastChanged = step(grid, nextGrid, cols, rows, rule.K, rule.T, offs);
+    const tmp = grid; grid = nextGrid; nextGrid = tmp;
+    stepCount++;
+
+    if (lastChanged === 0) {
+      zeroStreak++;
+      if (zeroStreak > DEAD_RESEED_FRAMES) {
+        seedGrid(grid, rule.K, (rngSeedCounter++) * 2654435761 >>> 0);
+        zeroStreak = 0;
+      }
+    } else {
+      zeroStreak = 0;
+    }
+
+    if (lut.length !== rule.K) buildLut(rule.K);
+    paint();
+
+    paramsEl.textContent =
+      'rule   ' + rule.label + '\n' +
+      'states ' + rule.K + '\n' +
+      'range  ' + rule.R + '\n' +
+      'thresh ' + rule.T + '\n' +
+      'step   ' + stepCount;
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
