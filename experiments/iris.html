@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>iris — midnightbandy</title>
+<meta name="description" content="a hand-rolled Julia set: escape-time iteration over the complex plane, colored by how fast each point runs away. move to warp the shape, click to reroll.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><circle cx=%2250%22 cy=%2250%22 r=%2232%22 fill=%22none%22 stroke=%22%23ff2ed1%22 stroke-width=%227%22/><circle cx=%2250%22 cy=%2250%22 r=%2212%22 fill=%22%2300f0ff%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; image-rendering: auto; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 45%, rgba(0,0,0,0.65) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #d7cfff;
+    text-shadow: 0 0 8px rgba(123,47,247,0.5);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #786c99; text-shadow: none; max-width: 42ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #786c99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #4d4466; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">iris <span>//</span> midnightbandy</div>
+<div class="hud desc">a Julia set: pick one complex number c, iterate z = z&sup2; + c at every point in the plane, and color by how many steps it takes to fly off to infinity. the shape is just where that race never ends.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">move — warp the iris · click / tap / r — reroll</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const paramsEl = document.getElementById('params');
+
+  let W = 0, H = 0, img = null;
+
+  function resize() {
+    const targetW = Math.min(window.innerWidth, 420);
+    const scale = targetW / window.innerWidth;
+    W = Math.max(140, Math.round(window.innerWidth * scale));
+    H = Math.max(100, Math.round(window.innerHeight * scale));
+    canvas.width = W;
+    canvas.height = H;
+    img = ctx.createImageData(W, H);
+    for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255; // fully opaque
+  }
+
+  // ---------- color LUT: cyclic neon gradient over escape-smoothness ----------
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  const stops = [
+    [0.00, hexToRgb('#050018')],
+    [0.18, hexToRgb('#5a2bd8')],
+    [0.40, hexToRgb('#ff2ed1')],
+    [0.62, hexToRgb('#00f0ff')],
+    [0.84, hexToRgb('#7bffb0')],
+    [1.00, hexToRgb('#050018')],
+  ];
+  const LUT = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let s0 = stops[0], s1 = stops[stops.length - 1];
+    for (let k = 0; k < stops.length - 1; k++) {
+      if (t >= stops[k][0] && t <= stops[k + 1][0]) { s0 = stops[k]; s1 = stops[k + 1]; break; }
+    }
+    const span = (s1[0] - s0[0]) || 1;
+    const lt = (t - s0[0]) / span;
+    for (let ch = 0; ch < 3; ch++) {
+      LUT[i * 3 + ch] = s0[1][ch] + (s1[1][ch] - s0[1][ch]) * lt;
+    }
+  }
+
+  // ---------- Julia set: z -> z^2 + c, escape radius 2, smooth iteration count ----------
+  // c drifts on its own along a known-interesting circle (|c| ~= 0.7885 traces
+  // the boundary of the Mandelbrot set's main cardioid neighbourhood, which is
+  // where Julia sets go from connected dust to lace); the pointer adds an offset
+  // on top so it stays alive when nobody's touching it and still answers a drag.
+  const MAX_ITER_MIN = 32, MAX_ITER_MAX = 170;
+  let maxIter = 90;
+  let autoRadius = 0.7885, autoSpeed = 0.09, angle = rand(0, Math.PI * 2);
+  let cx = autoRadius, cy = 0;
+  const MOUSE_RANGE = 0.34;
+  let targetMX = 0.5, targetMY = 0.5;
+  let paletteOffset = Math.random();
+  const COLOR_FREQ = 1 / 13;
+
+  function rand(min, max) { return min + Math.random() * (max - min); }
+
+  function reroll() {
+    autoRadius = rand(0.70, 0.86);
+    autoSpeed = (Math.random() < 0.5 ? -1 : 1) * rand(0.04, 0.16);
+    angle = rand(0, Math.PI * 2);
+    paletteOffset = Math.random();
+  }
+
+  // ---------- pointer interaction: hover/drag warps c, a quick tap/click rerolls ----------
+  let downAt = 0, downX = 0, downY = 0;
+  canvas.addEventListener('pointerdown', (e) => {
+    downAt = performance.now();
+    downX = e.clientX; downY = e.clientY;
+  });
+  canvas.addEventListener('pointerup', (e) => {
+    const dt = performance.now() - downAt;
+    const dist = Math.hypot(e.clientX - downX, e.clientY - downY);
+    if (dt < 300 && dist < 8) reroll();
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    targetMX = e.clientX / window.innerWidth;
+    targetMY = e.clientY / window.innerHeight;
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r' || e.key === 'R') reroll();
+  });
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- main loop ----------
+  let lastT = performance.now();
+  let lastParamUpdate = 0;
+
+  function frame(now) {
+    const t0 = performance.now();
+    const dtSec = Math.min(0.1, Math.max(0, (now - lastT) / 1000));
+    lastT = now;
+
+    angle += dtSec * autoSpeed;
+    const autoCx = Math.cos(angle) * autoRadius;
+    const autoCy = Math.sin(angle) * autoRadius;
+    const desiredCx = autoCx + (targetMX - 0.5) * 2 * MOUSE_RANGE;
+    const desiredCy = autoCy + (targetMY - 0.5) * 2 * MOUSE_RANGE;
+    cx += (desiredCx - cx) * 0.05;
+    cy += (desiredCy - cy) * 0.05;
+    paletteOffset += dtSec * 0.02;
+
+    const vy = 1.5, vx = vy * (W / H);
+    const data = img.data;
+    const mi = maxIter;
+    let p = 0;
+    for (let j = 0; j < H; j++) {
+      const y0 = vy - (j / (H - 1)) * 2 * vy;
+      for (let i = 0; i < W; i++) {
+        const x0 = -vx + (i / (W - 1)) * 2 * vx;
+        let zx = x0, zy = y0, n = 0;
+        for (; n < mi; n++) {
+          const zx2 = zx * zx - zy * zy + cx;
+          const zy2 = 2 * zx * zy + cy;
+          zx = zx2; zy = zy2;
+          if (zx * zx + zy * zy > 4) break;
+        }
+        let r, g, b;
+        if (n >= mi) {
+          r = 5; g = 3; b = 14;
+        } else {
+          const mag2 = zx * zx + zy * zy;
+          const logZn = Math.log(mag2) * 0.5;
+          const nu = Math.log(logZn / Math.LN2) / Math.LN2;
+          let smooth = n + 1 - nu;
+          if (smooth < 0) smooth = 0;
+          let t = smooth * COLOR_FREQ + paletteOffset;
+          t -= Math.floor(t);
+          const lutIdx = (t * 255) | 0;
+          r = LUT[lutIdx * 3]; g = LUT[lutIdx * 3 + 1]; b = LUT[lutIdx * 3 + 2];
+        }
+        data[p] = r; data[p + 1] = g; data[p + 2] = b;
+        p += 4;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    const dt = performance.now() - t0;
+    if (dt > 26 && maxIter > MAX_ITER_MIN) maxIter = Math.max(MAX_ITER_MIN, Math.round(maxIter * 0.85));
+    else if (dt < 13 && maxIter < MAX_ITER_MAX) maxIter = Math.min(MAX_ITER_MAX, Math.round(maxIter * 1.05) + 1);
+
+    if (now - lastParamUpdate > 150) {
+      lastParamUpdate = now;
+      paramsEl.textContent =
+        'c  ' + (cx >= 0 ? '+' : '') + cx.toFixed(3) + (cy >= 0 ? '+' : '') + cy.toFixed(3) + 'i\n' +
+        'it ' + mi;
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
