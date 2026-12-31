@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>facet — midnightbandy</title>
+<meta name="description" content="a hand-rolled Voronoi tessellation, Lloyd-relaxing toward a balance it never reaches: every seed drifts toward the centroid of its own cell while a slow jitter keeps it from ever quite arriving. move to pull the lattice toward you, click to split a cell and drop a new seed, r to reroll.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><polygon points=%2250,52 50,12 86,32%22 fill=%22%2300f0ff%22/><polygon points=%2250,52 86,32 92,70%22 fill=%22%23ff2ed1%22/><polygon points=%2250,52 92,70 40,92%22 fill=%22%237b2ff7%22/><polygon points=%2250,52 40,92 8,58%22 fill=%22%235affc4%22/><polygon points=%2250,52 8,58 14,22%22 fill=%22%2300f0ff%22/><polygon points=%2250,52 14,22 50,12%22 fill=%22%23ff2ed1%22/></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at 50% -10%, rgba(123,47,247,0.14), transparent 55%),
+                radial-gradient(ellipse at center, transparent 40%, rgba(0,0,0,0.68) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #bfefff;
+    text-shadow: 0 0 8px rgba(0,240,255,0.45);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #6c7a99; text-shadow: none; max-width: 46ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #6c7a99; text-align: right; text-shadow: none; }
+  .params { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #45507a; text-align: right; text-shadow: none; white-space: pre; }
+  @media (max-width: 560px) { .hint { display: none; } .desc { max-width: 68vw; } }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">facet <span>//</span> midnightbandy</div>
+<div class="hud desc">a hand-rolled Voronoi tessellation: every seed drifts toward the centroid of its own cell — Lloyd's algorithm — while a slow jitter keeps the lattice from ever quite settling.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">move — pull the lattice · click — split a cell · r — reroll</div>
+<div class="hud params" id="params"></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const paramsEl = document.getElementById('params');
+
+  // --- pure math/state below: no DOM or canvas references, so these
+  // functions can be lifted verbatim into a Node harness and checked for
+  // bad values, bounded positions, and a centroid pass that behaves even
+  // when a seed is assigned zero cells. See the commit message for the
+  // harness this was run through. ---
+
+  function makeRng(seed) {
+    let s = seed >>> 0;
+    return function () {
+      s = (s + 0x6D2B79F5) | 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Brute-force nearest-seed assignment over a cols x rows grid (grid
+  // units, not screen pixels). Fills idGrid with the winning seed index
+  // per cell and accumulates per-seed (sumX, sumY, count) into accum —
+  // the raw material for next frame's Lloyd centroid.
+  function assignVoronoi(cols, rows, seeds, idGrid, accum) {
+    accum.fill(0);
+    const n = seeds.length;
+    for (let gy = 0; gy < rows; gy++) {
+      const rowOff = gy * cols;
+      for (let gx = 0; gx < cols; gx++) {
+        let best = 0, bestD = Infinity;
+        for (let i = 0; i < n; i++) {
+          const dx = seeds[i].x - gx, dy = seeds[i].y - gy;
+          const d = dx * dx + dy * dy;
+          if (d < bestD) { bestD = d; best = i; }
+        }
+        idGrid[rowOff + gx] = best;
+        accum[best * 3] += gx;
+        accum[best * 3 + 1] += gy;
+        accum[best * 3 + 2] += 1;
+      }
+    }
+  }
+
+  // Moves every seed toward the centroid of the cell it just won (Lloyd
+  // relaxation), adds a damped random-walk jitter so the tessellation
+  // never fully converges, lets a nearby mouse tug seeds toward it, and
+  // clamps everything back inside the grid. A seed that won zero cells
+  // (accum count 0) is left where it is rather than divided by zero.
+  function relaxSeeds(seeds, accum, cols, rows, mouse, dt, rng) {
+    const RELAX = 0.035;
+    const JITTER_DAMP = 0.9;
+    const JITTER_KICK = 0.02;
+    const MARGIN = 1.5;
+    const MOUSE_R = Math.min(cols, rows) * 0.22;
+    const MOUSE_STR = 1.1;
+    const step = dt * 60;
+    for (let i = 0; i < seeds.length; i++) {
+      const s = seeds[i];
+      const n = accum[i * 3 + 2];
+      if (n > 0) {
+        const cx = accum[i * 3] / n;
+        const cy = accum[i * 3 + 1] / n;
+        s.x += (cx - s.x) * RELAX;
+        s.y += (cy - s.y) * RELAX;
+      }
+      s.vx = s.vx * JITTER_DAMP + (rng() - 0.5) * JITTER_KICK;
+      s.vy = s.vy * JITTER_DAMP + (rng() - 0.5) * JITTER_KICK;
+      s.x += s.vx * step;
+      s.y += s.vy * step;
+      if (mouse && mouse.active) {
+        const dx = mouse.gx - s.x, dy = mouse.gy - s.y;
+        const d = Math.sqrt(dx * dx + dy * dy) + 1e-6;
+        if (d < MOUSE_R) {
+          const f = (1 - d / MOUSE_R) * MOUSE_STR;
+          s.x += (dx / d) * f * step;
+          s.y += (dy / d) * f * step;
+        }
+      }
+      if (s.x < MARGIN) s.x = MARGIN; else if (s.x > cols - MARGIN) s.x = cols - MARGIN;
+      if (s.y < MARGIN) s.y = MARGIN; else if (s.y > rows - MARGIN) s.y = rows - MARGIN;
+      if (!Number.isFinite(s.x) || !Number.isFinite(s.y)) {
+        s.x = cols / 2; s.y = rows / 2; s.vx = 0; s.vy = 0;
+      }
+    }
+  }
+
+  // ---------- render colors ----------
+  const WHEEL = [
+    [0, 240, 255],   // cyan   #00f0ff
+    [255, 46, 209],  // magenta #ff2ed1
+    [123, 47, 247],  // violet #7b2ff7
+    [90, 255, 196],  // mint   #5affc4
+  ];
+
+  // ---------- state ----------
+  const CELL_PX = 8;
+  const N_SEEDS_INITIAL = 14;
+  const MAX_SEEDS = 34;
+  const FILL_BRIGHT = 0.3;
+
+  let W = 0, H = 0, cols = 0, rows = 0;
+  let seeds = [];
+  let idGrid, accum;
+  let gridCanvas, gridCtx, imageData, pixels;
+  let colorCursor = 0;
+  let rng = makeRng(1);
+  let stepCount = 0;
+
+  function spawnSeed(gx, gy) {
+    seeds.push({ x: gx, y: gy, vx: 0, vy: 0, c: colorCursor % WHEEL.length });
+    colorCursor++;
+  }
+
+  function reroll() {
+    seeds = [];
+    rng = makeRng((Date.now() ^ (Math.random() * 0xffffffff)) >>> 0);
+    for (let i = 0; i < N_SEEDS_INITIAL; i++) {
+      spawnSeed(rng() * cols, rng() * rows);
+    }
+    stepCount = 0;
+  }
+
+  function rebuild() {
+    W = canvas.width = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+    ctx.imageSmoothingEnabled = false;
+
+    cols = Math.min(200, Math.max(60, Math.floor(W / CELL_PX)));
+    rows = Math.min(120, Math.max(40, Math.floor(H / CELL_PX)));
+    idGrid = new Int32Array(cols * rows);
+
+    gridCanvas = document.createElement('canvas');
+    gridCanvas.width = cols;
+    gridCanvas.height = rows;
+    gridCtx = gridCanvas.getContext('2d');
+    imageData = gridCtx.createImageData(cols, rows);
+    pixels = imageData.data;
+    for (let i = 3; i < pixels.length; i += 4) pixels[i] = 255; // fully opaque
+
+    reroll();
+  }
+
+  // ---------- pointer / keyboard ----------
+  const mouse = { gx: 0, gy: 0, active: false };
+  let lastMove = 0;
+
+  function toGrid(clientX, clientY) {
+    return [(clientX / W) * cols, (clientY / H) * rows];
+  }
+
+  canvas.addEventListener('pointermove', (e) => {
+    const [gx, gy] = toGrid(e.clientX, e.clientY);
+    mouse.gx = gx; mouse.gy = gy; mouse.active = true;
+    lastMove = performance.now();
+  });
+  canvas.addEventListener('pointerleave', () => { mouse.active = false; });
+  canvas.addEventListener('pointerdown', (e) => {
+    if (seeds.length < MAX_SEEDS) {
+      const [gx, gy] = toGrid(e.clientX, e.clientY);
+      spawnSeed(gx, gy);
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key.toLowerCase() === 'r') reroll();
+  });
+  window.addEventListener('resize', rebuild);
+  rebuild();
+
+  function paint() {
+    for (let gy = 0; gy < rows; gy++) {
+      for (let gx = 0; gx < cols; gx++) {
+        const idx = gy * cols + gx;
+        const id = idGrid[idx];
+        const rgb = WHEEL[seeds[id].c];
+        let isEdge = false, other = id;
+        if (gx + 1 < cols && idGrid[idx + 1] !== id) { isEdge = true; other = idGrid[idx + 1]; }
+        else if (gx > 0 && idGrid[idx - 1] !== id) { isEdge = true; other = idGrid[idx - 1]; }
+        else if (gy + 1 < rows && idGrid[idx + cols] !== id) { isEdge = true; other = idGrid[idx + cols]; }
+        else if (gy > 0 && idGrid[idx - cols] !== id) { isEdge = true; other = idGrid[idx - cols]; }
+
+        const p = idx * 4;
+        if (isEdge) {
+          const o = WHEEL[seeds[other].c];
+          pixels[p] = Math.min(255, (rgb[0] + o[0]) * 0.65 + 30);
+          pixels[p + 1] = Math.min(255, (rgb[1] + o[1]) * 0.65 + 30);
+          pixels[p + 2] = Math.min(255, (rgb[2] + o[2]) * 0.65 + 30);
+        } else {
+          pixels[p] = rgb[0] * FILL_BRIGHT;
+          pixels[p + 1] = rgb[1] * FILL_BRIGHT;
+          pixels[p + 2] = rgb[2] * FILL_BRIGHT;
+        }
+      }
+    }
+    gridCtx.putImageData(imageData, 0, 0);
+
+    ctx.fillStyle = '#020105';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.globalAlpha = 0.5;
+    ctx.filter = 'blur(5px)';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+    ctx.filter = 'none';
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(gridCanvas, 0, 0, cols, rows, 0, 0, W, H);
+  }
+
+  // ---------- main loop ----------
+  let last = performance.now();
+  const MAX_DT = 1 / 30;
+
+  function tick(now) {
+    const dt = Math.min(MAX_DT, Math.max(0, (now - last) / 1000));
+    last = now;
+
+    if (mouse.active && now - lastMove > 1200) mouse.active = false;
+
+    accum = accum && accum.length === seeds.length * 3 ? accum : new Float64Array(seeds.length * 3);
+    assignVoronoi(cols, rows, seeds, idGrid, accum);
+    paint();
+    relaxSeeds(seeds, accum, cols, rows, mouse, dt, rng);
+    stepCount++;
+
+    if (stepCount % 15 === 0) {
+      paramsEl.textContent =
+        'seeds  ' + seeds.length + '\n' +
+        'grid   ' + cols + 'x' + rows + '\n' +
+        'step   ' + stepCount;
+    }
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame((t) => { last = t; requestAnimationFrame(tick); });
+})();
+</script>
+
+</body>
+</html>
