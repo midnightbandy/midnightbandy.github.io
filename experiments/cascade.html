@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>cascade — midnightbandy</title>
+<meta name="description" content="the logistic map, x → r·x·(1−x), stacked column by column across r: one curve splits in two, then four, then drowns in chaos. drag to zoom into the cascade, click to step back out, move to watch one orbit decide its fate.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 fill=%22black%22/><text x=%2250%22 y=%2268%22 font-size=%2256%22 text-anchor=%22middle%22 fill=%22%235affc4%22>⋔</text></svg>">
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  body { font-family: 'JetBrains Mono', monospace; cursor: crosshair; }
+
+  canvas { position: fixed; inset: 0; display: block; touch-action: none; }
+  #c { width: 100%; height: 100%; }
+
+  #vignette {
+    position: fixed; inset: 0; z-index: 2; pointer-events: none;
+    background: radial-gradient(ellipse at center, transparent 45%, rgba(0,0,0,0.6) 100%);
+  }
+
+  .hud {
+    position: fixed;
+    z-index: 5;
+    color: #d7cfff;
+    text-shadow: 0 0 8px rgba(123,47,247,0.5);
+    user-select: none;
+    pointer-events: none;
+  }
+  .title { top: 28px; left: 28px; font-size: clamp(16px, 3vw, 22px); font-weight: 700; letter-spacing: -0.01em; }
+  .title span { color: #ff2ed1; text-shadow: 0 0 10px rgba(255,46,209,0.7); }
+  .desc { top: 60px; left: 29px; font-size: 11px; letter-spacing: 0.06em; color: #786c99; text-shadow: none; max-width: 42ch; }
+  .back { bottom: 28px; left: 28px; font-size: 11px; pointer-events: auto; }
+  .back a { color: #00f0ff; text-decoration: none; }
+  .back a:hover { text-decoration: underline; }
+  .hint { bottom: 28px; right: 28px; font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em; color: #786c99; text-align: right; text-shadow: none; }
+  .rlabel { top: 28px; right: 28px; font-size: 10px; letter-spacing: 0.04em; color: #5affc4; text-shadow: 0 0 8px rgba(90,255,196,0.45); text-align: right; white-space: pre; }
+
+  .cobwrap {
+    position: fixed; top: 68px; right: 28px; z-index: 5;
+    width: 150px; height: 150px;
+    border: 1px solid rgba(123,47,247,0.35);
+    background: rgba(5,3,14,0.55);
+  }
+  #cob { width: 100%; height: 100%; display: block; }
+
+  @media (max-width: 560px) {
+    .hint { display: none; }
+    .desc { max-width: 68vw; }
+    .cobwrap { width: 96px; height: 96px; top: 64px; }
+    .rlabel { font-size: 9px; }
+  }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="vignette"></div>
+
+<div class="hud title">cascade <span>//</span> logistic map</div>
+<div class="hud desc">x → r·x·(1−x), iterated and stacked column by column across r. one curve splits into two, then four, then drowns in chaos — with quiet windows of order hiding inside the noise.</div>
+<div class="hud back"><a href="../index.html">← midnightbandy</a></div>
+<div class="hud hint">drag — zoom in · click — zoom out · move — trace an orbit · r — reset</div>
+<div class="hud rlabel" id="rlabel"></div>
+<div class="cobwrap"><canvas id="cob"></canvas></div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const cobCanvas = document.getElementById('cob');
+  const cobCtx = cobCanvas.getContext('2d');
+  const cobWrapEl = document.querySelector('.cobwrap');
+  const rlabelEl = document.getElementById('rlabel');
+
+  // ---------- color LUT: density -> neon gradient ----------
+  function hexToRgb(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+  const stops = [
+    [0.00, hexToRgb('#000000')],
+    [0.16, hexToRgb('#0a1240')],
+    [0.38, hexToRgb('#5a2bd8')],
+    [0.62, hexToRgb('#00f0ff')],
+    [0.84, hexToRgb('#ff2ed1')],
+    [1.00, hexToRgb('#eafff6')],
+  ];
+  const LUT = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let s0 = stops[0], s1 = stops[stops.length - 1];
+    for (let k = 0; k < stops.length - 1; k++) {
+      if (t >= stops[k][0] && t <= stops[k + 1][0]) { s0 = stops[k]; s1 = stops[k + 1]; break; }
+    }
+    const span = (s1[0] - s0[0]) || 1;
+    const lt = (t - s0[0]) / span;
+    for (let c = 0; c < 3; c++) LUT[i * 3 + c] = s0[1][c] + (s1[1][c] - s0[1][c]) * lt;
+  }
+
+  // ---------- state ----------
+  const ROOT_R_MIN = 2.4, ROOT_R_MAX = 4.0;
+  let curRMin = ROOT_R_MIN, curRMax = ROOT_R_MAX;
+  let zoomStack = [];
+
+  let W = 0, H = 0, counts = null, img = null;
+  let dpr = 1;
+
+  const SETTLE = 350;   // discard transient before sampling
+  const SAMPLES = 400;  // iterations plotted per column
+  const CAP = 6;        // per-pixel hit count that already reads as "full bright"
+
+  function logistic(x, r) { return r * x * (1 - x); }
+
+  function renderDiagram() {
+    counts.fill(0);
+    const span = curRMax - curRMin;
+    for (let x = 0; x < W; x++) {
+      const r = curRMin + (x + 0.5) / W * span;
+      let xv = 0.5;
+      for (let i = 0; i < SETTLE; i++) xv = logistic(xv, r);
+      const col = x;
+      for (let i = 0; i < SAMPLES; i++) {
+        xv = logistic(xv, r);
+        let row = ((1 - xv) * (H - 1)) | 0;
+        if (row < 0) row = 0; else if (row > H - 1) row = H - 1;
+        counts[row * W + col]++;
+      }
+    }
+    const data = img.data;
+    for (let i = 0, p = 0; i < counts.length; i++, p += 4) {
+      const v = counts[i];
+      let lutIdx = 0;
+      if (v > 0) {
+        lutIdx = (Math.min(v, CAP) / CAP * 255) | 0;
+        if (lutIdx > 255) lutIdx = 255;
+      }
+      data[p] = LUT[lutIdx * 3];
+      data[p + 1] = LUT[lutIdx * 3 + 1];
+      data[p + 2] = LUT[lutIdx * 3 + 2];
+    }
+  }
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = Math.min(Math.round(window.innerWidth * dpr), 1400);
+    H = Math.min(Math.round(window.innerHeight * dpr), 900);
+    canvas.width = W;
+    canvas.height = H;
+    counts = new Float32Array(W * H);
+    img = ctx.createImageData(W, H);
+    for (let i = 3; i < img.data.length; i += 4) img.data[i] = 255;
+
+    const cw = cobWrapEl.clientWidth, ch = cobWrapEl.clientHeight;
+    cobCanvas.width = Math.round(cw * dpr);
+    cobCanvas.height = Math.round(ch * dpr);
+
+    renderDiagram();
+  }
+
+  // ---------- zoom / pan ----------
+  function zoomTo(rA, rB) {
+    const lo = Math.min(rA, rB), hi = Math.max(rA, rB);
+    const width = Math.max(hi - lo, 0.0008);
+    zoomStack.push([curRMin, curRMax]);
+    curRMin = lo; curRMax = lo + width;
+    renderDiagram();
+  }
+
+  function zoomOut() {
+    if (zoomStack.length === 0) return;
+    [curRMin, curRMax] = zoomStack.pop();
+    renderDiagram();
+  }
+
+  function resetView() {
+    zoomStack = [];
+    curRMin = ROOT_R_MIN; curRMax = ROOT_R_MAX;
+    renderDiagram();
+  }
+
+  // ---------- pointer interaction ----------
+  let dragging = false, downX = 0, downAt = 0, curX = 0;
+  let pointerFracX = 0.5, havePointer = false;
+
+  canvas.addEventListener('pointerdown', (e) => {
+    dragging = true;
+    downAt = performance.now();
+    downX = e.clientX; curX = e.clientX;
+  });
+  window.addEventListener('pointermove', (e) => {
+    pointerFracX = Math.min(1, Math.max(0, e.clientX / window.innerWidth));
+    havePointer = true;
+    if (dragging) curX = e.clientX;
+  });
+  window.addEventListener('pointerup', (e) => {
+    if (!dragging) return;
+    dragging = false;
+    const dist = Math.abs(e.clientX - downX);
+    if (dist > 8) {
+      const span = curRMax - curRMin;
+      const fracA = Math.min(1, Math.max(0, downX / window.innerWidth));
+      const fracB = Math.min(1, Math.max(0, e.clientX / window.innerWidth));
+      zoomTo(curRMin + fracA * span, curRMin + fracB * span);
+    } else {
+      zoomOut();
+    }
+  });
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'r' || e.key === 'R') resetView();
+  });
+  window.addEventListener('resize', resize);
+  resize();
+
+  // ---------- cobweb trail ----------
+  let cobR = NaN;
+  let cobX = 0.2;
+  let trail = []; // each: {x1,y1,x2,y2}
+  const TRAIL_MAX = 120;
+  let cobAccum = 0;
+  const COB_STEP_MS = 70;
+  let lastT = performance.now();
+
+  function resetCobweb(r) {
+    cobR = r;
+    cobX = 0.2;
+    trail = [];
+  }
+
+  function stepCobweb() {
+    const r = cobR;
+    const fx = logistic(cobX, r);
+    trail.push({ x1: cobX, y1: cobX, x2: cobX, y2: fx });   // vertical: up to the curve
+    trail.push({ x1: cobX, y1: fx, x2: fx, y2: fx });       // horizontal: over to the diagonal
+    cobX = fx;
+    while (trail.length > TRAIL_MAX) trail.shift();
+  }
+
+  function drawCobweb() {
+    const pw = cobCanvas.width, ph = cobCanvas.height;
+    cobCtx.clearRect(0, 0, pw, ph);
+    const pad = 12 * dpr;
+    const x0 = pad, x1 = pw - pad, y0 = ph - pad, y1 = pad; // y flipped: data 0 at bottom
+    const toPx = (xv, yv) => [x0 + xv * (x1 - x0), y0 + yv * (y1 - y0)];
+
+    // diagonal y = x
+    cobCtx.strokeStyle = 'rgba(123,47,247,0.5)';
+    cobCtx.lineWidth = 1;
+    cobCtx.beginPath();
+    let [ax, ay] = toPx(0, 0); cobCtx.moveTo(ax, ay);
+    [ax, ay] = toPx(1, 1); cobCtx.lineTo(ax, ay);
+    cobCtx.stroke();
+
+    // parabola y = r*x*(1-x)
+    cobCtx.strokeStyle = 'rgba(0,240,255,0.6)';
+    cobCtx.beginPath();
+    for (let i = 0; i <= 48; i++) {
+      const xv = i / 48;
+      const yv = logistic(xv, cobR || ROOT_R_MIN);
+      const [px, py] = toPx(xv, Math.min(1, Math.max(0, yv)));
+      if (i === 0) cobCtx.moveTo(px, py); else cobCtx.lineTo(px, py);
+    }
+    cobCtx.stroke();
+
+    // cobweb trail, fading with age
+    const n = trail.length;
+    for (let i = 0; i < n; i++) {
+      const seg = trail[i];
+      const alpha = 0.12 + 0.75 * (i / Math.max(1, n - 1));
+      cobCtx.strokeStyle = 'rgba(255,46,209,' + alpha.toFixed(3) + ')';
+      cobCtx.lineWidth = 1.2 * dpr;
+      cobCtx.beginPath();
+      let [sx, sy] = toPx(seg.x1, seg.y1);
+      let [ex, ey] = toPx(seg.x2, seg.y2);
+      cobCtx.moveTo(sx, sy); cobCtx.lineTo(ex, ey);
+      cobCtx.stroke();
+    }
+
+    // current point
+    const [cx, cy] = toPx(cobX, cobX);
+    cobCtx.fillStyle = '#5affc4';
+    cobCtx.beginPath();
+    cobCtx.arc(cx, cy, 2.2 * dpr, 0, Math.PI * 2);
+    cobCtx.fill();
+  }
+
+  // ---------- main loop ----------
+  function frame(now) {
+    const dt = now - lastT;
+    lastT = now;
+
+    ctx.putImageData(img, 0, 0);
+
+    const span = curRMax - curRMin;
+    const hoverR = curRMin + pointerFracX * span;
+    if (!havePointer) {
+      // no pointer yet: sit in the middle of the current view
+      if (isNaN(cobR)) resetCobweb(curRMin + span * 0.5);
+    } else if (isNaN(cobR) || Math.abs(hoverR - cobR) > Math.max(1e-4, span * 1e-4)) {
+      resetCobweb(hoverR);
+    }
+
+    cobAccum += dt;
+    while (cobAccum > COB_STEP_MS) { stepCobweb(); cobAccum -= COB_STEP_MS; }
+    drawCobweb();
+
+    // crosshair at the sampled r
+    if (havePointer) {
+      const px = pointerFracX * W;
+      ctx.strokeStyle = 'rgba(90,255,196,0.28)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px, 0); ctx.lineTo(px, H);
+      ctx.stroke();
+    }
+
+    // drag-select rectangle
+    if (dragging) {
+      const a = Math.min(downX, curX) / window.innerWidth * W;
+      const b = Math.max(downX, curX) / window.innerWidth * W;
+      ctx.fillStyle = 'rgba(0,240,255,0.10)';
+      ctx.fillRect(a, 0, b - a, H);
+      ctx.strokeStyle = 'rgba(0,240,255,0.55)';
+      ctx.strokeRect(a + 0.5, 0.5, b - a - 1, H - 1);
+    }
+
+    // axis ticks
+    ctx.font = (10 * dpr) + 'px monospace';
+    ctx.fillStyle = 'rgba(120,108,153,0.8)';
+    ctx.textBaseline = 'bottom';
+    ctx.textAlign = 'left';
+    ctx.fillText('r=' + curRMin.toFixed(4), 10 * dpr, H - 8 * dpr);
+    ctx.textAlign = 'right';
+    ctx.fillText('r=' + curRMax.toFixed(4), W - 10 * dpr, H - 8 * dpr);
+
+    rlabelEl.textContent =
+      'r  ' + hoverR.toFixed(4) + '\n' +
+      'view ' + curRMin.toFixed(3) + ' – ' + curRMax.toFixed(3);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+
+</body>
+</html>
